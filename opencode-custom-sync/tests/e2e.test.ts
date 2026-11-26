@@ -75,7 +75,8 @@ describe('e2e — syncSessions', () => {
     // Verify files exist in repo
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'session', 'sess-001.json'))).toBe(true);
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'message', 'msg-001.json'))).toBe(true);
-    expect(fs.existsSync(path.join(repoDir, 'sessions', 'opencode.db'))).toBe(true);
+    // .db files are excluded from sync
+    expect(fs.existsSync(path.join(repoDir, 'sessions', 'opencode.db'))).toBe(false);
   });
 
   it('syncs sessions from repo to local (adds only)', () => {
