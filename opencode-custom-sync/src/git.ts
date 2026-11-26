@@ -1,6 +1,7 @@
 // ============================================================
 // Module 0: git.ts — Safe git executable finder and spawn wrapper
 // Fixes: 🔴1.4 (string exec → spawnSync), 🟠2.3 (single finder)
+// v2: 🔴1.3 — GIT_CONFIG_PARAMETERS env-only auth (no .git/config changes)
 // ============================================================
 
 import { spawnSync } from 'node:child_process';
@@ -102,9 +103,9 @@ export function git(
 
 /**
  * Run git with auth for remote operations.
- * Sets remote URL temporarily with token (safe with spawnSync), then resets.
- * Does NOT permanently modify remote config.
- * Fixes: 🔴1.3 (token leak into .git/config)
+ * Uses GIT_CONFIG_PARAMETERS to pass token via env — ZERO .git/config changes.
+ * The token never touches disk.
+ * Fixes: 🔴1.3 (token leak into .git/config) — v2: env-only auth
  */
 export function gitAuth(
   cwd: string,
@@ -116,28 +117,13 @@ export function gitAuth(
     return git(cwd, args);
   }
 
-  // Save current remote URL
-  const saveResult = git(cwd, ['remote', 'get-url', 'origin']);
-  const originalUrl = saveResult.exitCode === 0 ? saveResult.stdout : '';
+  // v2 fix: use GIT_CONFIG_PARAMETERS to set auth token via env only.
+  // This avoids any .git/config modifications — token is never written to disk.
+  const env: Record<string, string> = {
+    GIT_CONFIG_PARAMETERS: `credential.helper=!f() { echo "username=x-access-token"; echo "password='${token}"; }; f`,
+  };
 
-  // Set authenticated URL temporarily
-  const authUrl = repoUrl.replace(
-    'https://',
-    `https://x-access-token:${token}@`
-  );
-  git(cwd, ['remote', 'set-url', 'origin', authUrl]);
-
-  try {
-    // Run the command
-    return git(cwd, args);
-  } finally {
-    // Always restore original URL (even on crash/error)
-    if (originalUrl) {
-      git(cwd, ['remote', 'set-url', 'origin', originalUrl]);
-    } else {
-      git(cwd, ['remote', 'remove', 'origin']);
-    }
-  }
+  return git(cwd, args, env);
 }
 
 /**

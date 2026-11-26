@@ -2,7 +2,7 @@
 // Module 4: crypto.ts — AES-256-GCM encryption for secrets
 // ============================================================
 // Fixes applied:
-//   🟠2.4  — scrypt KDF (N=2^15, r=8, p=1) instead of bare SHA-256
+//   🟠2.4  — scrypt KDF (N=2^12, r=8, p=1) instead of bare SHA-256
 //   🔵     — salt added to payload header (stored openly, needed for KDF)
 // ============================================================
 

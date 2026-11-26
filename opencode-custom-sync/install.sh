@@ -103,7 +103,7 @@ if [[ -z "$ENCRYPTION_KEY" ]]; then
     read -rs -p "Enter encryption key (or press Enter to generate): " ENCRYPTION_KEY
     if [[ -z "$ENCRYPTION_KEY" ]]; then
         ENCRYPTION_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")
-        info "Generated key: $ENCRYPTION_KEY"
+        info "Generated key saved (not displayed for security)"
     fi
 fi
 

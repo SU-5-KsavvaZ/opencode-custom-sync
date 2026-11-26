@@ -1,6 +1,10 @@
 // ============================================================
 // Module 2: watcher.ts — Hybrid file watcher (fs.watch + periodic scan)
 // ============================================================
+// v2 fixes:
+//   🟠5.1  — path.normalize → replace(/\\/g, '/') for cross-platform IGNORE_PATTERNS
+//   🟠6.1  — fileHash accepts previousHash, returns it on read error (no false-change)
+// ============================================================
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -31,13 +35,14 @@ const IGNORE_PATTERNS = [
 
 /**
  * Compute SHA-256 hash of a file.
+ * v2 fix: accepts previousHash, returns it on read error (no false-change)
  */
-export function fileHash(filePath: string): string {
+export function fileHash(filePath: string, previousHash?: string): string {
   try {
     const content = fs.readFileSync(filePath);
     return crypto.createHash('sha256').update(content).digest('hex');
   } catch {
-    return '';
+    return previousHash ?? '';
   }
 }
 
@@ -45,7 +50,8 @@ export function fileHash(filePath: string): string {
  * Check if a file path should be ignored.
  */
 export function shouldIgnore(filePath: string): boolean {
-  const normalized = path.normalize(filePath);
+  // v2 fix: normalize backslashes for cross-platform matching
+  const normalized = path.normalize(filePath).replace(/\\/g, '/');
   return IGNORE_PATTERNS.some(pattern => pattern.test(normalized));
 }
 

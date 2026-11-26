@@ -3,10 +3,11 @@
 // ============================================================
 // Fixes applied:
 //   🔴1.1  — syncToRepo() now called in 'local-to-repo' direction
-//   🔴1.3  — Token via http.extraHeader, never modifies remote URL
+//   🔴1.3  — Token via GIT_CONFIG_PARAMETERS, never modifies .git/config
 //   🔴1.4  — spawnSync (array args), no string construction
 //   🟠2.1  — workspaceRoot passed separately from localDataDir
 //   🟠2.6  — Error classification, no --allow-empty, git errors not swallowed
+//   🟠2.7  — .sync-state.lock added to gitignore block
 // ============================================================
 
 import * as fs from 'node:fs';

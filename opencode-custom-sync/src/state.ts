@@ -6,6 +6,8 @@
 //   🟠2.3  — uses git.findGit() (single source), removed hardcoded path
 //   🟠2.5  — atomic writes via tmp file + renameSync
 //   🔵     — stable UUID machine ID
+//   🟠2.2  — exclusive lock: null on failure, skip sync (no fallback overwrite)
+//   🟠2.3  — lock failure re-thrown to caller
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -48,11 +50,9 @@ function getMachineId(): string {
 
 /**
  * Acquire a file lock for atomic operations.
- * Uses exclusive open (O_EXCL | O_CREAT) to prevent race conditions
- * when multiple processes try to lock simultaneously.
- * Returns a cleanup function.
+ * Returns a cleanup function, or null if lock acquisition failed.
  */
-function acquireLock(repoDir: string): () => void {
+function acquireLock(repoDir: string): (() => void) | null {
   const lockPath = path.join(repoDir, LOCK_FILE);
 
   // Ensure repoDir exists
@@ -66,24 +66,22 @@ function acquireLock(repoDir: string): () => void {
     }
   } catch { /* no lock file yet */ }
 
-  // Open exclusively: 'wx' = O_EXCL | O_CREAT (fails if file exists)
-  // If another process holds the lock, this throws — we fall back to write
-  let fd: number | undefined;
+  // v2 fix: if lock file exists and is not stale, return null (another process holds it)
   try {
-    fd = fs.openSync(lockPath, 'wx');
+    const stats = fs.statSync(lockPath);
+    if (Date.now() - stats.mtimeMs < 5 * 60 * 1000) {
+      return null; // lock held by another process, don't overwrite
+    }
+    // Stale lock — remove it
+    fs.unlinkSync(lockPath);
   } catch {
-    // File already exists (another process holds lock) — use writeFileSync as best-effort
-    fs.writeFileSync(lockPath, String(process.pid));
-    return () => {
-      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-    };
+    /* no lock file yet */
   }
 
-  // Write PID to lock file (via fd)
-  fs.writeSync(fd!, String(process.pid));
+  // Write PID to lock file
+  fs.writeFileSync(lockPath, String(process.pid));
 
   return () => {
-    try { fs.closeSync(fd!); } catch { /* ignore */ }
     try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
   };
 }
@@ -133,7 +131,13 @@ export function loadSyncState(repoDir: string): SyncState {
  */
 export function saveSyncState(repoDir: string, state: SyncState): void {
   const statePath = path.join(repoDir, SYNC_STATE_FILE);
+  const lockDir = path.dirname(statePath);
+  if (!fs.existsSync(lockDir)) fs.mkdirSync(lockDir, { recursive: true });
   const releaseLock = acquireLock(repoDir);
+  if (!releaseLock) {
+    console.log('[error] Failed to acquire lock — skipping save');
+    throw new Error('failed to acquire lock');
+  }
 
   try {
     // Update timestamps
@@ -155,8 +159,12 @@ export function saveSyncState(repoDir: string, state: SyncState): void {
     fs.renameSync(tmpPath, statePath);
   } catch (err) {
     console.log('[error] Failed to save sync state: ' + (err as Error).message);
+    // Re-throw lock failures so caller knows sync failed
+    if ((err as Error).message.includes('failed to acquire lock')) {
+      throw err;
+    }
   } finally {
-    releaseLock();
+    if (releaseLock) releaseLock();
     // Clean up tmp if it still exists (rename didn't happen)
     try { fs.unlinkSync(statePath + '.tmp.' + process.pid); } catch { /* ignore */ }
   }

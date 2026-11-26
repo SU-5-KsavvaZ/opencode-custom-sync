@@ -1,6 +1,10 @@
 // ============================================================
 // OpenCode V2 Sync Plugin — entry point
 // ============================================================
+// v2 fixes:
+//   🟠1.1  — tool marker scoped per project (repoDir hash)
+//   🟠1.7  — watcher starts BEFORE initial sync (no lost events)
+// ============================================================
 
 import { Plugin } from '@opencode/plugin';
 import * as path from 'node:path';
@@ -11,7 +15,8 @@ import { loadConfig, getWatchPaths, getScanIntervalMs } from './config.js';
 import { syncEngine } from './sync-engine.js';
 import { startWatcher } from './watcher.js';
 import { getSyncStatus, resetSyncState } from './state.js';
-import type { SyncConfig, SyncResult } from './types.js';
+import type { SyncConfig } from './types.js';
+import * as crypto from 'node:crypto';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
 async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResult | undefined> {
@@ -97,8 +102,9 @@ export default Plugin.define({
       projectStates.set(stateKey, { config, dataDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0 });
 
       // Register tools via transform callback
-      // Guard: persistent versioned marker to avoid catalog refresh loops
-      const toolMarkerPath = path.join(dataDir, '.opencode-sync', '.tools-registered-v1');
+      // Guard: persistent marker scoped per project (repoDir hash) to avoid catalog refresh loops
+      const repoHash = crypto.createHash('md5').update(repoDir).digest('hex').slice(0, 8);
+      const toolMarkerPath = path.join(dataDir, '.opencode-sync', `.tools-registered-v1-${repoHash}`);
 
       _log('calling ctx.tool.transform...');
       await ctx.tool.transform((editor) => {
@@ -226,17 +232,8 @@ export default Plugin.define({
       });
       _log('ctx.tool.transform await completed');
 
-      // Auto-trigger initial sync if enabled
-      if (config.autoPull || config.autoPush) {
-        const ps = projectStates.get(stateKey);
-        if (ps) {
-          await safeSync(ps).catch((err) => {
-            _log(`Initial sync error: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-      }
-
       // Start file watcher for auto-sync (only if polling enabled)
+      // v2 fix: watcher starts BEFORE initial sync to prevent lost events
       if (config.polling?.enabled !== false) {
         const watchPaths = getWatchPaths(config);
 
@@ -264,6 +261,17 @@ export default Plugin.define({
             scanIntervalMs
           );
           _log(`Watcher started: ${watchPaths.length} paths, debounce ${debounceMs}ms`);
+        }
+      }
+
+      // v2 fix: initial sync AFTER watcher started (no lost events)
+      // Auto-trigger initial sync if enabled
+      if (config.autoPull || config.autoPush) {
+        const ps = projectStates.get(stateKey);
+        if (ps) {
+          await safeSync(ps).catch((err) => {
+            _log(`Initial sync error: ${err instanceof Error ? err.message : String(err)}`);
+          });
         }
       }
 

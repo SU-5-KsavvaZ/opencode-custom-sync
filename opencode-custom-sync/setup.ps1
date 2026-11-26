@@ -104,7 +104,8 @@ if (-not $EncryptionKey) {
     $EncryptionKey = Read-Host "Enter encryption key (or press Enter to generate)"
     if (-not $EncryptionKey) {
         $EncryptionKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes(32))
-        Log "Generated key: $EncryptionKey"
+        try { $EncryptionKey | Set-Clipboard } catch {}
+        Log "Generated key copied to clipboard (not displayed)"
     }
 }
 

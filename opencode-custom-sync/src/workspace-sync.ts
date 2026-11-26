@@ -160,6 +160,7 @@ function updateGitignore(repoDir: string, config: SyncConfig): void {
   const patterns = [
     // Sync internals
     '.sync-state.json',
+    '.sync-state.lock',
     '.sync-conflict-*',
     '*.enc',
   ];
