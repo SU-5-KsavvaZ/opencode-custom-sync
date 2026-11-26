@@ -3,11 +3,12 @@
 // ============================================================
 // Fixes applied:
 //   🔴1.1  — syncToRepo() now called in 'local-to-repo' direction
-//   🔴1.3  — Token via GIT_CONFIG_PARAMETERS, never modifies .git/config
+//   🔴1.3  — Token via http.extraHeader, never modifies .git/config
 //   🔴1.4  — spawnSync (array args), no string construction
 //   🟠2.1  — workspaceRoot passed separately from localDataDir
 //   🟠2.6  — Error classification, no --allow-empty, git errors not swallowed
 //   🟠2.7  — .sync-state.lock added to gitignore block
+//   🟠3.1  — dirty tree check before pull (prevents mid-op corruption)
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -127,6 +128,15 @@ function _syncCycle(
   const token = config.auth.token || '';
 
   try {
+    // ── Step 0: Check for dirty working tree before pull ──
+    const dirtyResult = git(repoDir, ['status', '--porcelain']);
+    if (dirtyResult.exitCode === 0 && dirtyResult.stdout.length > 0) {
+      console.log('[warn] Working tree is dirty — aborting pull to avoid data loss.');
+      result.errors.push('Working tree has uncommitted changes — pull aborted');
+      result.success = false;
+      return result;
+    }
+
     // ── Step 1: Pull latest from remote (skip for watcher-triggered syncs) ──
     if (!skipPull && config.autoPull) {
       console.log('[info] Pulling from remote...');

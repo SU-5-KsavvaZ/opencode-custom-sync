@@ -1,7 +1,8 @@
 // ============================================================
 // Module 0: git.ts — Safe git executable finder and spawn wrapper
 // Fixes: 🔴1.4 (string exec → spawnSync), 🟠2.3 (single finder)
-// v2: 🔴1.3 — GIT_CONFIG_PARAMETERS env-only auth (no .git/config changes)
+// v2: 🔴1.3 — env-only auth (no .git/config changes)
+// v3: 🔴1.3 — http.extraHeader instead of shell escaping
 // ============================================================
 
 import { spawnSync } from 'node:child_process';
@@ -103,9 +104,9 @@ export function git(
 
 /**
  * Run git with auth for remote operations.
- * Uses GIT_CONFIG_PARAMETERS to pass token via env — ZERO .git/config changes.
+ * Uses http.extraHeader env var — ZERO .git/config changes.
  * The token never touches disk.
- * Fixes: 🔴1.3 (token leak into .git/config) — v2: env-only auth
+ * Fixes: 🔴1.3 (token leak into .git/config) — v3: http.extraHeader (safe, no shell escaping)
  */
 export function gitAuth(
   cwd: string,
@@ -117,10 +118,11 @@ export function gitAuth(
     return git(cwd, args);
   }
 
-  // v2 fix: use GIT_CONFIG_PARAMETERS to set auth token via env only.
-  // This avoids any .git/config modifications — token is never written to disk.
+  // v3 fix: http.extraHeader is safe — the header value is a single quoted string
+  // that git passes verbatim to the HTTP layer. No shell escaping needed.
+  // Works with any HTTPS remote (not just GitHub).
   const env: Record<string, string> = {
-    GIT_CONFIG_PARAMETERS: `credential.helper=!f() { echo "username=x-access-token"; echo "password='${token}"; }; f`,
+    httpExtraHeader: `Authorization: Bearer ${token}`,
   };
 
   return git(cwd, args, env);

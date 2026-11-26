@@ -5,6 +5,7 @@
 //   🔴1.2  — SQLite files (.db, -wal, -shm) EXCLUDED from sync entirely
 //   🟡3.9  — Replaced blocking spin-wait with async setTimeout backoff
 //   🔵     — Removed unused imports (FileData, Resolution, computeHash)
+//   🟠3.1  — JSON validation + .bak backup before overwriting in repo-to-local
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -202,6 +203,23 @@ function copyDirToMaybeExisting(
       }
 
       if (!fs.existsSync(dstPath) || strategy === 'updated_at') {
+        // v3 fix: validate JSON before overwriting; backup corrupted originals
+        if (strategy === 'updated_at' && fs.existsSync(dstPath)) {
+          try {
+            const existing = fs.readFileSync(dstPath, 'utf8');
+            JSON.parse(existing); // will throw if invalid — skip copy
+          } catch {
+            // Local file is corrupt — don't overwrite with remote; keep local broken
+            errors.push('Skipping: local file is corrupt JSON, not overwriting with remote: ' + relPath);
+            continue;
+          }
+        }
+        // Backup before overwrite
+        if (fs.existsSync(dstPath)) {
+          try {
+            fs.copyFileSync(dstPath, dstPath + '.bak.' + Date.now());
+          } catch { /* backup is best-effort */ }
+        }
         if (!copyWithRetry(srcPath, dstPath)) {
           errors.push('Failed to copy: ' + srcPath);
         }

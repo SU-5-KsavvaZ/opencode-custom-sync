@@ -15,7 +15,7 @@ import { loadConfig, getWatchPaths, getScanIntervalMs } from './config.js';
 import { syncEngine } from './sync-engine.js';
 import { startWatcher } from './watcher.js';
 import { getSyncStatus, resetSyncState } from './state.js';
-import type { SyncConfig } from './types.js';
+import type { SyncConfig, SyncResult } from './types.js';
 import * as crypto from 'node:crypto';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
