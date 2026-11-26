@@ -16,6 +16,10 @@ import { syncSessions } from './session-sync.js';
 import { syncWorkspace } from './workspace-sync.js';
 import { loadSyncState, saveSyncState } from './state.js';
 import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js';
+import { encrypt } from './crypto.js';
+
+/** Prevent concurrent syncEngine calls for the same repoDir */
+const syncingRepos = new Set<string>();
 
 /** Files/directories to never sync (SQLite internals, etc.) */
 const NEVER_SYNC_PATTERNS = [
@@ -85,15 +89,38 @@ export async function syncEngine(
   workspaceRoot?: string,  // Fixes 🟠2.1: separate from localDataDir
   skipPull?: boolean  // Skip pull step (used by watcher-triggered syncs)
 ): Promise<SyncResult> {
+  // Internal lock: prevent concurrent syncEngine calls for same repoDir
+  if (syncingRepos.has(repoDir)) {
+    return { success: false, filesProcessed: 0, filesUpdated: 0, filesSkipped: 0, filesConflict: 0, errors: ['syncEngine: concurrent call blocked (same repoDir)'], timestamp: Date.now() };
+  }
+  syncingRepos.add(repoDir);
+
+  let result: SyncResult;
+  try {
+    result = _syncCycle(repoDir, config, localDataDir, workspaceRoot, skipPull);
+    return result;
+  } finally {
+    syncingRepos.delete(repoDir);
+  }
+}
+
+/** Internal sync cycle — called while lock is held */
+function _syncCycle(
+  repoDir: string,
+  config: SyncConfig,
+  localDataDir: string,
+  workspaceRoot?: string,
+  skipPull?: boolean
+): SyncResult {
   const result: SyncResult = {
-    success: true,
-    filesProcessed: 0,
-    filesUpdated: 0,
-    filesSkipped: 0,
-    filesConflict: 0,
-    errors: [],
-    timestamp: Date.now(),
-  };
+      success: true,
+      filesProcessed: 0,
+      filesUpdated: 0,
+      filesSkipped: 0,
+      filesConflict: 0,
+      errors: [],
+      timestamp: Date.now(),
+    };
 
   const state = loadSyncState(repoDir);
   const token = config.auth.token || '';
@@ -198,7 +225,7 @@ export async function syncEngine(
 
     // ── Step 4: Sync config files (local → repo only) ──
     if (config.tracks.configs) {
-      const openCodeDir = path.join(path.dirname(localDataDir), '..');
+      const openCodeDir = localDataDir;
       const configFiles = ['opencode.json', 'opencode.jsonc', 'AGENTS.md'];
       for (const configFile of configFiles) {
         const src = path.join(openCodeDir, configFile);
@@ -216,11 +243,10 @@ export async function syncEngine(
 
     // ── Step 5: Sync secrets (local → repo only, encrypted) ──
     if (config.tracks.secrets && config.encryption.key) {
-      const openCodeDir = path.dirname(localDataDir);
+      const openCodeDir = localDataDir;
       const envPath = path.join(openCodeDir, '.env');
       if (fs.existsSync(envPath)) {
         const content = fs.readFileSync(envPath, 'utf8');
-        const { encrypt } = await import('./crypto.js');
         const encrypted = encrypt(content, config.encryption.key);
         fs.mkdirSync(path.join(repoDir, 'secrets'), { recursive: true });
         fs.writeFileSync(path.join(repoDir, 'secrets', '.env.enc'), encrypted);

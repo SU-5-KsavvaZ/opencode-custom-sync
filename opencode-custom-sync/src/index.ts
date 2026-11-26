@@ -11,24 +11,26 @@ import { loadConfig, getWatchPaths, getScanIntervalMs } from './config.js';
 import { syncEngine } from './sync-engine.js';
 import { startWatcher } from './watcher.js';
 import { getSyncStatus, resetSyncState } from './state.js';
-import type { SyncConfig } from './types.js';
+import type { SyncConfig, SyncResult } from './types.js';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
-async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<void> {
+async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResult | undefined> {
   if (ps.syncRunning) {
     _log('sync already running, skipping');
-    return;
+    return undefined;
   }
   // Cooldown check: don't restart sync within 3s of last completion
   if (Date.now() < (ps.cooldownUntil || 0)) {
     _log('sync in cooldown, skipping');
-    return;
+    return undefined;
   }
   ps.syncRunning = true;
   try {
-    await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.workspaceRoot, skipPull).catch((err) => {
-      _log(`sync error: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.workspaceRoot, skipPull);
+    return result;
+  } catch (err) {
+    _log(`sync error: ${err instanceof Error ? err.message : String(err)}`);
+    return { success: false, filesProcessed: 0, filesUpdated: 0, filesSkipped: 0, filesConflict: 0, errors: [err instanceof Error ? err.message : String(err)], timestamp: Date.now() };
   } finally {
     ps.syncRunning = false;
     // Set cooldown: watcher won't trigger for 3s
@@ -95,8 +97,8 @@ export default Plugin.define({
       projectStates.set(stateKey, { config, dataDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0 });
 
       // Register tools via transform callback
-      // Guard: persistent marker to avoid catalog refresh loops
-      const toolMarkerPath = path.join(dataDir, '.opencode-sync', '.tools-registered');
+      // Guard: persistent versioned marker to avoid catalog refresh loops
+      const toolMarkerPath = path.join(dataDir, '.opencode-sync', '.tools-registered-v1');
 
       _log('calling ctx.tool.transform...');
       await ctx.tool.transform((editor) => {
@@ -121,7 +123,10 @@ export default Plugin.define({
             description: 'Pull changes from the sync repository and apply them to local sessions/workspace',
             execute: async () => {
               try {
-                const result = await syncEngine(repoDir, config, dataDir, workspaceRoot);
+                const ps = projectStates.get(stateKey);
+                if (!ps) return { content: 'Plugin not initialized for this directory.' };
+                const result = await safeSync(ps, false); // full sync (pull + push)
+                if (!result) return { content: 'Sync skipped (cooldown or already running).' };
                 return {
                   content: result.success
                     ? `Synced ${result.filesProcessed} files successfully.`
@@ -139,11 +144,15 @@ export default Plugin.define({
             description: 'Commit local changes and push to the sync repository',
             execute: async () => {
               try {
+                const ps = projectStates.get(stateKey);
+                if (!ps) return { content: 'Plugin not initialized for this directory.' };
                 const status = await getSyncStatus(repoDir);
                 if (!status.hasUncommitted && status.gitAvailable) {
                   return { content: 'No uncommitted changes to push.' };
                 }
-                const result = await syncEngine(repoDir, config, dataDir, workspaceRoot);
+                // skipPull=true: only commit and push, don't pull first
+                const result = await safeSync(ps, true);
+                if (!result) return { content: 'Sync skipped (cooldown or already running).' };
                 return {
                   content: result.success
                     ? `Pushed ${result.filesProcessed} files successfully.`

@@ -164,7 +164,11 @@ export function loadConfig(
 
     if (userConfig.encryption && typeof userConfig.encryption === 'object') {
       const ec = userConfig.encryption as Record<string, unknown>;
-      if (ec.key && typeof ec.key === 'string') defaults.encryption.key = resolveEnvRefs(ec.key);
+      // Security: encryption key MUST come from env var only — reject config-provided key
+      if (ec.key) {
+        console.log('[warn] sync: encryption.key in config is ignored — must be set via SYNC_ENCRYPTION_KEY env var');
+      }
+      // encryption.key is already set from process.env.SYNC_ENCRYPTION_KEY in defaults
     }
 
     if (userConfig.tracks && typeof userConfig.tracks === 'object') {

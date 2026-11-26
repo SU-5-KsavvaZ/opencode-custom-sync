@@ -136,6 +136,7 @@ export function maybeEncrypt(
 /**
  * Decrypt a file's content if it was encrypted.
  * Returns original content unchanged if not encrypted format.
+ * Re-throws errors for wrong key or tampered data.
  */
 export function maybeDecrypt(content: string, key: string | undefined): string {
   if (!key) return content;
@@ -144,8 +145,12 @@ export function maybeDecrypt(content: string, key: string | undefined): string {
     if (parsed && typeof parsed.v === 'number') {
       return decrypt(parsed, key);
     }
-  } catch {
-    // Not JSON, not encrypted
+  } catch (err) {
+    // Only ignore "not JSON" parse errors — re-throw crypto errors (wrong key, tampered)
+    if (err instanceof SyntaxError) {
+      return content;
+    }
+    throw err;
   }
   return content;
 }

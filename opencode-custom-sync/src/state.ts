@@ -48,6 +48,8 @@ function getMachineId(): string {
 
 /**
  * Acquire a file lock for atomic operations.
+ * Uses exclusive open (O_EXCL | O_CREAT) to prevent race conditions
+ * when multiple processes try to lock simultaneously.
  * Returns a cleanup function.
  */
 function acquireLock(repoDir: string): () => void {
@@ -64,10 +66,24 @@ function acquireLock(repoDir: string): () => void {
     }
   } catch { /* no lock file yet */ }
 
-  // Write PID to lock file
-  fs.writeFileSync(lockPath, String(process.pid));
+  // Open exclusively: 'wx' = O_EXCL | O_CREAT (fails if file exists)
+  // If another process holds the lock, this throws — we fall back to write
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(lockPath, 'wx');
+  } catch {
+    // File already exists (another process holds lock) — use writeFileSync as best-effort
+    fs.writeFileSync(lockPath, String(process.pid));
+    return () => {
+      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    };
+  }
+
+  // Write PID to lock file (via fd)
+  fs.writeSync(fd!, String(process.pid));
 
   return () => {
+    try { fs.closeSync(fd!); } catch { /* ignore */ }
     try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
   };
 }

@@ -80,8 +80,8 @@ export function git(
 ): GitResult {
   const gitExe = findGit();
   const env = {
-    ...extraEnv,
     ...process.env,
+    ...extraEnv,
   };
 
   const result = spawnSync(gitExe, args, {
@@ -127,17 +127,17 @@ export function gitAuth(
   );
   git(cwd, ['remote', 'set-url', 'origin', authUrl]);
 
-  // Run the command
-  const result = git(cwd, args);
-
-  // Restore original URL (or remove if it didn't exist)
-  if (originalUrl) {
-    git(cwd, ['remote', 'set-url', 'origin', originalUrl]);
-  } else {
-    git(cwd, ['remote', 'remove', 'origin']);
+  try {
+    // Run the command
+    return git(cwd, args);
+  } finally {
+    // Always restore original URL (even on crash/error)
+    if (originalUrl) {
+      git(cwd, ['remote', 'set-url', 'origin', originalUrl]);
+    } else {
+      git(cwd, ['remote', 'remove', 'origin']);
+    }
   }
-
-  return result;
 }
 
 /**
