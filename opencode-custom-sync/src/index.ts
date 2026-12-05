@@ -26,7 +26,9 @@ import * as fs from 'node:fs';
 import { loadConfig, getWatchPaths, getScanIntervalMs } from './config.js';
 import { syncEngine } from './sync-engine.js';
 import { startWatcher } from './watcher.js';
-import { getSyncStatus, resetSyncState, ensureStateDir } from './state.js';
+import { getSyncStatus, resetSyncState, ensureStateDir, loadSyncState } from './state.js';
+import { git } from './git.js';
+import { loadJournal, restoreFile, tombstoneKey } from './deletions.js';
 import type { SyncConfig, SyncResult } from './types.js';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
@@ -42,7 +44,10 @@ async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResul
   }
   ps.syncRunning = true;
   try {
-    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.configDir, ps.workspaceRoot, skipPull);
+    // Drain watcher-reported deletions; if the cycle fails midway the manifest
+    // diff on the next FULL cycle re-detects them (safety net).
+    const pendingDeletions = ps.pendingDeletions.splice(0, ps.pendingDeletions.length);
+    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.configDir, ps.workspaceRoot, skipPull, pendingDeletions);
     return result;
   } catch (err) {
     _log(`sync error: ${err instanceof Error ? err.message : String(err)}`);
@@ -69,6 +74,8 @@ interface ProjectState {
   watcherStop?: () => void;
   syncRunning: boolean;
   cooldownUntil: number;
+  /** Absolute paths the watcher reported as deleted — drained by the next sync */
+  pendingDeletions: string[];
 }
 
 const projectStates = new Map<string, ProjectState>();
@@ -132,7 +139,14 @@ export default definePlugin({
       const configDir = pluginConfig?.openCodeDir || getDefaultConfigDir();
       const dataDir = pluginConfig?.localDataDir || getDefaultDataDir();
       const repoDir = pluginConfig?.repoDir || path.join(dataDir, '.opencode-sync');
-      const workspaceRoot = pluginConfig?.workspaceRoot as string | undefined;
+      // Bug 7: workspaceRoot in sync.json is machine-specific. If the path
+      // does not exist on THIS machine, disable the workspace track instead
+      // of syncing a bogus/foreign path.
+      let workspaceRoot = pluginConfig?.workspaceRoot as string | undefined;
+      if (workspaceRoot && !fs.existsSync(workspaceRoot)) {
+        _log(`workspaceRoot does not exist here (${workspaceRoot}) — workspace track disabled on this machine`);
+        workspaceRoot = undefined;
+      }
       const stateKey = workspaceRoot || dataDir;
 
       _log(`dirs: configDir=${configDir} dataDir=${dataDir} repoDir=${repoDir}`);
@@ -146,7 +160,7 @@ export default definePlugin({
         return;
       }
 
-      projectStates.set(stateKey, { config, dataDir, configDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0 });
+      projectStates.set(stateKey, { config, dataDir, configDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0, pendingDeletions: [] });
 
       // P1-1: Register tools via transform callback with WeakSet guard
       // No file marker — registration state lives in memory
@@ -168,7 +182,13 @@ export default definePlugin({
         });
 
         // Build tool definitions
-        const tools = [
+        interface LocalTool {
+          name: string;
+          description: string;
+          input?: Record<string, unknown>;
+          execute: (input: unknown) => Promise<{ content: string }>;
+        }
+        const tools: LocalTool[] = [
           {
             name: 'sync_pull',
             description: 'Pull changes from the sync repository and apply them to local sessions/workspace',
@@ -220,13 +240,23 @@ export default definePlugin({
           },
           {
             name: 'sync_status',
-            description: 'Show sync status: last sync time, pending changes, uncommitted/unpushed flags',
+            description: 'Show sync status: last sync time, pending changes, uncommitted/unpushed flags, deletion journal',
             execute: async () => {
               try {
                 const status = await getSyncStatus(repoDir, configDir);
                 const lastSync = status.lastSync
                   ? new Date(status.lastSync).toISOString()
                   : 'Never';
+                // Deletion journal overview (tombstones.json + local applied markers)
+                let delLine = 'Deletions: journal unavailable';
+                try {
+                  const journal = loadJournal(repoDir);
+                  const st = loadSyncState(repoDir, configDir);
+                  const appliedSet = new Set(st.appliedTombstones ?? []);
+                  const pendingDel = journal.filter((e) => !appliedSet.has(tombstoneKey(e)));
+                  delLine = `Deletions: ${journal.length} recorded, ${pendingDel.length} pending apply` +
+                    (pendingDel.length > 0 ? ' (use sync_restore <path> to bring a file back)' : '');
+                } catch { /* journal read failed — keep default line */ }
                 return {
                   content: [
                     `Last sync: ${lastSync}`,
@@ -234,6 +264,7 @@ export default definePlugin({
                     `Uncommitted: ${status.hasUncommitted ? 'Yes' : 'No'}`,
                     `Unpushed: ${status.hasUnpushed ? 'Yes' : 'No'}`,
                     `Git available: ${status.gitAvailable ? 'Yes' : 'No'}`,
+                    delLine,
                   ].join('\n'),
                 };
               } catch (err) {
@@ -258,6 +289,44 @@ export default definePlugin({
               }
             },
           },
+          {
+            name: 'sync_restore',
+            description: 'Restore a deleted file from git history back into the repo and locally. Accepts a local path or a repo-relative path (workspace/..., configs/..., sessions/...).',
+            input: {
+              type: 'object',
+              properties: {
+                path: { type: 'string', description: 'Path of the deleted file (local absolute/relative or repo-relative, e.g. "workspace/foo.ts" or "configs/sync.json")' },
+              },
+              required: ['path'],
+              additionalProperties: false,
+            },
+            execute: async (rawInput: unknown) => {
+              try {
+                const ps = projectStates.get(stateKey);
+                if (!ps) return { content: 'Plugin not initialized for this directory.' };
+                const input = (rawInput ?? {}) as { path?: string };
+                const target = input.path;
+                if (!target || typeof target !== 'string') {
+                  return { content: 'Usage: sync_restore with a path, e.g. "workspace/foo.ts" or a local file path.' };
+                }
+                const out = restoreFile(
+                  ps.repoDir,
+                  target,
+                  {
+                    configDir: ps.configDir,
+                    sessionsDir: ps.config.tracks.sessionsDir,
+                    workspaceRoot: ps.workspaceRoot,
+                  },
+                  git
+                );
+                return { content: (out.ok ? '✓ ' : '✗ ') + out.message };
+              } catch (err) {
+                return {
+                  content: `Restore error: ${err instanceof Error ? err.message : String(err)}`,
+                };
+              }
+            },
+          },
         ];
 
         // Add each tool
@@ -266,7 +335,7 @@ export default definePlugin({
           editor.add({
             name: tool.name,
             description: tool.description,
-            input: { type: 'object', properties: {}, additionalProperties: false },
+            input: tool.input ?? { type: 'object', properties: {}, additionalProperties: false },
             options: { namespace: 'sync', codemode: true },
             execute: tool.execute,
           });
@@ -300,7 +369,13 @@ export default definePlugin({
               }
               _log(`${changes.length} file(s) changed, auto-sync triggered`);
               const ps = projectStates.get(stateKey);
-              if (ps) await safeSync(ps, true); // skip pull for watcher-triggered syncs
+              if (ps) {
+                // Queue deletions — the sync cycle turns them into tombstones
+                for (const c of changes) {
+                  if (c.eventType === 'delete') ps.pendingDeletions.push(c.filePath);
+                }
+                await safeSync(ps, true); // push-mode cycle: pull + upload, no repo→local
+              }
             },
             debounceMs,
             scanIntervalMs

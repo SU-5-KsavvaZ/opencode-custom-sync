@@ -109,7 +109,7 @@ describe('Stability — state management under concurrency simulation', () => {
 
   it('save and load state atomically', () => {
     const state = loadSyncState(repoDir, os.homedir());
-    expect(state.version).toBe(2);
+    expect(state.version).toBe(3);
     expect(typeof state.machineId).toBe('string');
     expect(state.machineId.length).toBe(36); // UUID v4
 
@@ -158,7 +158,7 @@ describe('Stability — state management under concurrency simulation', () => {
 
     // Should not throw, returns fresh state
     const state = loadSyncState(repoDir, os.homedir());
-    expect(state.version).toBe(2);
+    expect(state.version).toBe(3);
   });
 
   it('lock file is cleaned up after save', () => {

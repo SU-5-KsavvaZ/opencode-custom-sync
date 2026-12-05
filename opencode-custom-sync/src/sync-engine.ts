@@ -11,8 +11,7 @@
 //   P0-3   — dirty check only on tracked files, skip when skipPull=true
 //   P0-4   — pull --rebase --autostash instead of --ff-only
 //   P0-4   — repo→local before local→repo (don't overwrite new remote files)
-//   M7     — deletions are NOT propagated (documented limitation; would cause
-//            delete/restore churn between machines without tombstones)
+//   M7     — RESOLVED in v2: deletions propagate via tombstone journal (see bottom)
 //   C3     — sessions synced from config.tracks.sessionsDir (recursive *.json)
 //   C4     — secrets decrypt repo→local (restore on new machine)
 //   M3     — single state object per cycle; remoteCommit persisted at step 7
@@ -23,6 +22,12 @@
 //   P0-7   — async copyWithRetry with proper await
 //   P0-8   — no .bak files inside OpenCode directory
 //   P1-8   — lock covers entire cycle, not just state save
+// v2 (deletions): M7 RESOLVED — deletions propagate via tombstones.json
+//   journal (committed) + git history (deleted content lives only in history).
+//   Modes: 'full' (startup / sync_pull): pull + repo→local + local→repo;
+//          'push' (watcher): pull + local→repo only — no repo→local resurrection.
+//   Detection: watcher delete events (runtime) + persistent manifest diff
+//   (deletions made while OpenCode was off, full cycles only).
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -30,10 +35,24 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import type { SyncConfig, SyncResult } from './types.js';
 import { syncSessions } from './session-sync.js';
-import { syncWorkspace, syncPluginsDir } from './workspace-sync.js';
+import { syncWorkspace, syncPluginsDir, listFiles, buildExcludes } from './workspace-sync.js';
 import { loadSyncState, saveSyncState, ensureStateDir } from './state.js';
 import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js';
 import { encrypt, decrypt } from './crypto.js';
+import {
+  loadJournal, saveJournal, recordDeletion, recordDeletionByArea, applyJournal,
+  scanAreaFiles, loadManifest, saveManifest, manifestKey,
+  type SyncRoots, type SyncArea,
+} from './deletions.js';
+import { matchesExclude } from './file-sync.js';
+
+/** Config files synced between configDir and repoDir/configs/ */
+const CONFIG_FILES = ['opencode.json', 'opencode.jsonc', 'AGENTS.md', 'sync.json'];
+
+/** Process start time — the offline gate for tombstone application.
+ *  Deletions created before this moment happened while the machine was off
+ *  (or in an earlier session) and are reported, not applied automatically. */
+const PROCESS_START = Date.now();
 
 /** Prevent concurrent syncEngine calls for the same repoDir */
 const syncingRepos = new Set<string>();
@@ -152,7 +171,8 @@ export async function syncEngine(
   localDataDir: string,
   configDir: string, // P0-5: config directory (separate from dataDir)
   workspaceRoot?: string,  // Fixes 🟠2.1: separate from localDataDir
-  skipPull?: boolean  // Skip pull step (used by watcher-triggered syncs)
+  skipPull?: boolean,  // true → 'push' mode (watcher/sync_push): no repo→local pass
+  pendingDeletions?: string[]  // absolute paths the watcher reported as deleted
 ): Promise<SyncResult> {
   // Internal lock: prevent concurrent syncEngine calls for same repoDir
   if (syncingRepos.has(repoDir)) {
@@ -162,7 +182,7 @@ export async function syncEngine(
 
   let result: SyncResult;
   try {
-    result = await _syncCycle(repoDir, config, localDataDir, configDir, workspaceRoot, skipPull);
+    result = await _syncCycle(repoDir, config, localDataDir, configDir, workspaceRoot, skipPull, pendingDeletions);
     return result;
   } finally {
     syncingRepos.delete(repoDir);
@@ -176,7 +196,8 @@ async function _syncCycle(
   localDataDir: string,
   configDir: string,
   workspaceRoot?: string,
-  skipPull?: boolean
+  skipPull?: boolean,
+  pendingDeletions?: string[]
 ): Promise<SyncResult> {
   const result: SyncResult = {
       success: true,
@@ -189,6 +210,15 @@ async function _syncCycle(
     };
 
   const token = config.auth.token || '';
+  // 'full': startup / sync_pull — pull + repo→local + local→repo
+  // 'push': watcher / sync_push — pull + local→repo only (no resurrection)
+  const mode: 'full' | 'push' = skipPull ? 'push' : 'full';
+  const delCfg = config.deletions ?? { enabled: true, maxPerCycle: 100 };
+  const roots: SyncRoots = {
+    configDir,
+    sessionsDir: config.tracks.sessionsDir,
+    workspaceRoot,
+  };
 
   // M3: single state object for the whole cycle — remoteCommit set after pull
   // and persisted once at the end (step 7)
@@ -256,6 +286,99 @@ async function _syncCycle(
       }
     }
 
+    // ── Step 1.5: Record local deletions as tombstones ──
+    // Source 1 (full cycles): diff the persisted manifest against disk —
+    //   catches deletions made while OpenCode was NOT running. First run only
+    //   builds the baseline (a new machine must not mass-delete anything).
+    // Source 2 (all cycles): files the watcher reported as deleted.
+    // Sessions are covered by watcher events only (no manifest for sessions).
+    let manifestCurrent: Record<string, string> | null = null;
+
+    if (delCfg.enabled) {
+      const hashFile = (absPath: string): string =>
+        crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+
+      // Build current file map for manifest-covered areas
+      const current: Record<string, string> = {};
+      const activeAreas = new Set<string>();
+      const wsExcludes = buildExcludes(config);
+      if (config.tracks.workspace && workspaceRoot && fs.existsSync(workspaceRoot)) {
+        activeAreas.add('workspace');
+        const wsFiles = scanAreaFiles(workspaceRoot, hashFile, (rel) => matchesExclude(rel, wsExcludes));
+        for (const [rel, h] of Object.entries(wsFiles)) current[manifestKey('workspace', rel)] = h;
+      }
+      activeAreas.add('plugins');
+      const pluginRoot = path.join(configDir, 'plugins');
+      if (fs.existsSync(pluginRoot)) {
+        const plugFiles = scanAreaFiles(pluginRoot, hashFile, (rel) =>
+          matchesExclude(rel, ['node_modules/', '.git/', '*.sync-conflict-*']));
+        for (const [rel, h] of Object.entries(plugFiles)) current[manifestKey('plugins', rel)] = h;
+      }
+      activeAreas.add('configs');
+      for (const configFile of CONFIG_FILES) {
+        const p = path.join(configDir, configFile);
+        if (fs.existsSync(p)) {
+          try { current[manifestKey('configs', configFile)] = hashFile(p); } catch { /* unreadable */ }
+        }
+      }
+      manifestCurrent = current;
+
+      const journal = loadJournal(repoDir);
+      let journalChanged = false;
+      let recorded = 0;
+
+      // Source 1: manifest diff (full cycles only)
+      if (mode === 'full') {
+        const manifest = loadManifest(repoDir);
+        if (manifest) {
+          for (const key of Object.keys(manifest.files)) {
+            if (current[key] !== undefined) continue;
+            const sep = key.indexOf(':');
+            if (sep < 0) continue;
+            const area = key.slice(0, sep);
+            const rel = key.slice(sep + 1);
+            if (!activeAreas.has(area)) continue; // track disabled — not a deletion
+            const rec = recordDeletionByArea(repoDir, state.machineId, area as SyncArea, rel, journal);
+            if (rec) { recorded++; journalChanged = true; }
+          }
+        }
+      }
+
+      // Source 2: watcher-reported deletions
+      if (pendingDeletions && pendingDeletions.length > 0) {
+        for (const absPath of pendingDeletions) {
+          const rec = recordDeletion(repoDir, state.machineId, absPath, roots, journal);
+          if (rec) { recorded++; journalChanged = true; }
+        }
+      }
+
+      if (recorded > 0) {
+        console.log(`[info] Recorded ${recorded} deletion(s) as tombstones.`);
+        result.deletionsRecorded = recorded;
+      }
+      if (journalChanged) saveJournal(repoDir, journal);
+    }
+
+    // ── Step 1.6: Apply tombstones (deletions from this or another machine) ──
+    // BEFORE repo→local (removed repo copies must not be restored) and BEFORE
+    // local→repo (a file deleted here must not be re-uploaded).
+    // Offline gate: tombstones created before PROCESS_START are reported only.
+    if (delCfg.enabled) {
+      const applyRes = applyJournal(repoDir, state, roots, delCfg.maxPerCycle, PROCESS_START);
+      if (applyRes.deleted.length > 0) {
+        console.log(`[info] Applied ${applyRes.deleted.length} deletion(s) from tombstone journal.`);
+        result.deletionsApplied = applyRes.deleted.length;
+      }
+      if (applyRes.skippedOffline > 0) {
+        result.deletionsSkippedOffline = applyRes.skippedOffline;
+        console.log(`[info] ${applyRes.skippedOffline} deletion(s) made while offline — not applied (see sync_status / sync_restore).`);
+      }
+      if (applyRes.throttled) {
+        result.deletionsThrottled = true;
+        result.errors.push(`Deletion batch throttled: more than ${delCfg.maxPerCycle} pending tombstones — nothing applied this cycle`);
+      }
+    }
+
     // ── Step 2: C3: Sync sessions from the configured sessionsDir ──
     // (P0-5: sessionsDir comes from config, NOT localDataDir. OpenCode v2
     // stores native sessions in SQLite — excluded; JSON sessions from plugins
@@ -263,18 +386,22 @@ async function _syncCycle(
     if (config.tracks.sessions) {
       const sessionsDir = config.tracks.sessionsDir || localDataDir;
 
-      console.log('[info] Syncing sessions (repo → local)...');
-      const repoToLocal = await syncSessions(
-        sessionsDir,
-        repoDir,
-        config,
-        'repo-to-local'
-      );
-      result.filesProcessed += repoToLocal.filesProcessed;
-      result.filesUpdated += repoToLocal.filesUpdated;
-      result.filesSkipped += repoToLocal.filesSkipped;
-      result.filesConflict += repoToLocal.filesConflict;
-      if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
+      // repo→local only in full mode: runtime cycles must not resurrect
+      // files (the user's model: download at startup, upload/delete at runtime)
+      if (mode === 'full') {
+        console.log('[info] Syncing sessions (repo → local)...');
+        const repoToLocal = await syncSessions(
+          sessionsDir,
+          repoDir,
+          config,
+          'repo-to-local'
+        );
+        result.filesProcessed += repoToLocal.filesProcessed;
+        result.filesUpdated += repoToLocal.filesUpdated;
+        result.filesSkipped += repoToLocal.filesSkipped;
+        result.filesConflict += repoToLocal.filesConflict;
+        if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
+      }
 
       console.log('[info] Syncing sessions (local → repo)...');
       const localToRepo = await syncSessions(
@@ -291,18 +418,21 @@ async function _syncCycle(
 
     // ── Step 3: Sync workspace (repo→local FIRST, then local→repo) ──
     if (config.tracks.workspace && workspaceRoot) {
-      console.log('[info] Syncing workspace (repo → local)...');
-      const repoToLocal = syncWorkspace(
-        workspaceRoot,
-        repoDir,
-        config,
-        'repo-to-local'
-      );
-      result.filesProcessed += repoToLocal.filesProcessed;
-      result.filesUpdated += repoToLocal.filesUpdated;
-      result.filesSkipped += repoToLocal.filesSkipped;
-      result.filesConflict += repoToLocal.filesConflict;
-      if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
+      // repo→local only in full mode (see step 2 — no runtime resurrection)
+      if (mode === 'full') {
+        console.log('[info] Syncing workspace (repo → local)...');
+        const repoToLocal = syncWorkspace(
+          workspaceRoot,
+          repoDir,
+          config,
+          'repo-to-local'
+        );
+        result.filesProcessed += repoToLocal.filesProcessed;
+        result.filesUpdated += repoToLocal.filesUpdated;
+        result.filesSkipped += repoToLocal.filesSkipped;
+        result.filesConflict += repoToLocal.filesConflict;
+        if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
+      }
 
       console.log('[info] Syncing workspace (local → repo)...');
       const localToRepo = syncWorkspace(
@@ -321,17 +451,19 @@ async function _syncCycle(
 
     // ── Step 4: P0-5: Sync config files from configDir (not dataDir!) ──
     if (config.tracks.configs) {
-      // Plugins dir: repo→local FIRST (conflict-safe), then local→repo —
-      // same ordering rule as sessions/workspace (P0-4)
+      // Plugins dir: repo→local FIRST (conflict-safe) in full mode, then
+      // local→repo — same ordering rule as sessions/workspace (P0-4)
       const onUnresolvable = config.conflict?.onUnresolvable ?? 'keep-local';
 
-      console.log('[info] Syncing plugins dir (repo → local)...');
-      const plugR2L = syncPluginsDir(configDir, repoDir, 'repo-to-local', onUnresolvable);
-      result.filesProcessed += plugR2L.filesProcessed;
-      result.filesUpdated += plugR2L.filesUpdated;
-      result.filesSkipped += plugR2L.filesSkipped;
-      result.filesConflict += plugR2L.filesConflict;
-      if (!plugR2L.success) result.errors.push(...plugR2L.errors);
+      if (mode === 'full') {
+        console.log('[info] Syncing plugins dir (repo → local)...');
+        const plugR2L = syncPluginsDir(configDir, repoDir, 'repo-to-local', onUnresolvable);
+        result.filesProcessed += plugR2L.filesProcessed;
+        result.filesUpdated += plugR2L.filesUpdated;
+        result.filesSkipped += plugR2L.filesSkipped;
+        result.filesConflict += plugR2L.filesConflict;
+        if (!plugR2L.success) result.errors.push(...plugR2L.errors);
+      }
 
       console.log('[info] Syncing plugins dir (local → repo)...');
       const plugL2R = syncPluginsDir(configDir, repoDir, 'local-to-repo');
@@ -340,19 +472,68 @@ async function _syncCycle(
       result.filesSkipped += plugL2R.filesSkipped;
       if (!plugL2R.success) result.errors.push(...plugL2R.errors);
 
-      // sync.json holds the sync config for file-loaded plugins (they get no
-      // options from opencode.json); it must travel like the other config files
-      const configFiles = ['opencode.json', 'opencode.jsonc', 'AGENTS.md', 'sync.json'];
-      for (const configFile of configFiles) {
+      // Config files travel BOTH ways (bug 1: sync.json must reach a new
+      // machine) with three-way comparison (bug 2: a repo version that just
+      // arrived via pull must not be silently overwritten by a stale local
+      // copy). state.hashes['configs/<name>'] holds the last-known local hash,
+      // which tells "local changed" apart from "local is stale".
+      for (const configFile of CONFIG_FILES) {
         const src = path.join(configDir, configFile);
         const dst = path.join(repoDir, 'configs', configFile);
+        const hashKey = 'configs/' + configFile;
+        const localExists = fs.existsSync(src);
+        const repoExists = fs.existsSync(dst);
 
-        if (fs.existsSync(src)) {
-          const content = fs.readFileSync(src, 'utf8');
+        // repo→local: only full mode, only when local file is missing
+        if (mode === 'full' && !localExists && repoExists) {
+          try {
+            fs.mkdirSync(configDir, { recursive: true });
+            fs.copyFileSync(dst, src);
+            state.hashes[hashKey] = sha256hex(fs.readFileSync(src, 'utf8'));
+            result.filesProcessed++;
+            result.filesUpdated++;
+            console.log(`[info] Config restored from repo: ${configFile}`);
+          } catch (err) {
+            result.errors.push(`Config restore failed (${configFile}): ${(err as Error).message}`);
+          }
+          continue;
+        }
+
+        if (!localExists) continue;
+
+        const localContent = fs.readFileSync(src, 'utf8');
+        const localHash = sha256hex(localContent);
+        const repoContent = repoExists ? fs.readFileSync(dst, 'utf8') : null;
+        const repoHash = repoContent !== null ? sha256hex(repoContent) : null;
+        const lastKnown = state.hashes[hashKey];
+
+        result.filesProcessed++;
+
+        if (repoHash === null) {
+          // Not in the repo yet → push
           fs.mkdirSync(path.dirname(dst), { recursive: true });
-          fs.writeFileSync(dst, content);
-          result.filesProcessed++;
+          fs.writeFileSync(dst, localContent);
+          state.hashes[hashKey] = localHash;
           result.filesUpdated++;
+        } else if (localHash === repoHash) {
+          // Identical → nothing to do (no commit spam)
+          result.filesSkipped++;
+          state.hashes[hashKey] = localHash;
+        } else if (lastKnown === undefined || lastKnown === repoHash) {
+          // Local changed (or first sighting) → local wins
+          fs.writeFileSync(dst, localContent);
+          state.hashes[hashKey] = localHash;
+          result.filesUpdated++;
+        } else if (lastKnown === localHash) {
+          // Local untouched, repo changed on another machine → pull it down
+          fs.writeFileSync(src, repoContent as string);
+          state.hashes[hashKey] = repoHash;
+          result.filesUpdated++;
+          console.log(`[info] Config updated from repo: ${configFile}`);
+        } else {
+          // Both sides changed independently → conflict; keep local, report
+          result.filesConflict++;
+          result.errors.push(`Config conflict: ${configFile} changed on both machines — kept local, resolve manually`);
         }
       }
     }
@@ -460,8 +641,9 @@ async function _syncCycle(
     }
 
     // ── Step 7: Save state (M3: the cycle's state object — remoteCommit and
-    // secrets hash included; saveSyncState stamps lastSync) ──
+    // secrets hash included; saveSyncState stamps lastSync) + manifest ──
     saveSyncState(repoDir, state);
+    if (manifestCurrent) saveManifest(repoDir, manifestCurrent);
 
   } catch (err) {
     result.success = false;

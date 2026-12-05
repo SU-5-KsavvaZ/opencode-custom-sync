@@ -1,0 +1,460 @@
+// ============================================================
+// Module: deletions.ts — tombstone journal for deletion propagation
+// ============================================================
+// Design (variant C — no trash directory):
+//   * A deletion is recorded as a tombstone in `repoDir/tombstones.json`. That
+//     file is committed like any other repo file, so every machine sees it.
+//   * The deleted CONTENT lives only in git history — recovering a file is
+//     `sync_restore`, which checks it out of the last commit that still had it.
+//   * Each machine tracks which tombstones it already applied in its local
+//     state (`.git/opencode-sync/.sync-state.json`, never committed). Without
+//     that per-machine marker a file the user recreated afterwards would be
+//     deleted again on the next cycle.
+//   * Resurrection becomes impossible: the repo copy is removed together with
+//     the tombstone, so the repo→local pass has nothing to restore.
+// ============================================================
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+/** Journal file name at the root of the sync repo (committed). */
+export const TOMBSTONES_FILE = 'tombstones.json';
+
+/** Sync areas — each maps a local directory to a directory inside the repo. */
+export type SyncArea = 'workspace' | 'sessions' | 'configs' | 'plugins';
+
+/** One recorded deletion. */
+export interface Tombstone {
+  area: SyncArea;
+  /** Path relative to the area root, always with forward slashes. */
+  rel: string;
+  /** Epoch ms when the deletion was recorded. */
+  deletedAt: number;
+  machineId: string;
+}
+
+export interface TombstoneJournal {
+  version: 1;
+  entries: Tombstone[];
+}
+
+/** Local roots needed to map an absolute path onto an area. */
+export interface SyncRoots {
+  configDir: string;
+  sessionsDir?: string;
+  workspaceRoot?: string;
+}
+
+/** Hard cap on journal size — old entries are pruned (git history keeps everything). */
+const MAX_ENTRIES = 2000;
+/** Journal entries older than this are pruned. */
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Repo-relative directory that holds a given area. */
+export function repoAreaDir(area: SyncArea): string {
+  switch (area) {
+    case 'workspace': return 'workspace';
+    case 'sessions': return 'sessions';
+    case 'configs': return 'configs';
+    case 'plugins': return path.join('configs', 'plugins');
+  }
+}
+
+/** Path of a tombstoned file inside the sync repo. */
+export function repoPathFor(area: SyncArea, rel: string): string {
+  return path.join(repoAreaDir(area), rel);
+}
+
+/** Absolute local path of a tombstoned file. Returns null when the root is unknown. */
+export function localPathFor(area: SyncArea, rel: string, roots: SyncRoots): string | null {
+  switch (area) {
+    case 'workspace':
+      return roots.workspaceRoot ? path.join(roots.workspaceRoot, rel) : null;
+    case 'sessions':
+      return roots.sessionsDir ? path.join(roots.sessionsDir, rel) : null;
+    case 'configs':
+      return path.join(roots.configDir, rel);
+    case 'plugins':
+      return path.join(roots.configDir, 'plugins', rel);
+  }
+}
+
+/** Stable identity of a tombstone (used for per-machine "already applied" tracking). */
+export function tombstoneKey(t: Tombstone): string {
+  return `${t.area}:${t.rel}@${t.deletedAt}`;
+}
+
+function toRel(absPath: string, root: string): string | null {
+  const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  const a = norm(absPath);
+  const r = norm(root);
+  if (a === r) return null;
+  if (!a.toLowerCase().startsWith(r.toLowerCase() + '/')) return null;
+  return a.slice(r.length + 1);
+}
+
+/**
+ * Map an absolute local path onto (area, rel).
+ * Longest/most specific roots are checked first so that a path under
+ * configDir/plugins is not mistaken for a plain config file.
+ */
+export function classifyPath(absPath: string, roots: SyncRoots): { area: SyncArea; rel: string } | null {
+  // Order matters: configDir/plugins must be tested before configDir, and the
+  // workspace before the sessions dir (which may live inside the workspace).
+  const candidates: Array<{ area: SyncArea; root?: string }> = [
+    { area: 'plugins', root: path.join(roots.configDir, 'plugins') },
+    { area: 'configs', root: roots.configDir },
+    { area: 'workspace', root: roots.workspaceRoot },
+    { area: 'sessions', root: roots.sessionsDir },
+  ];
+  for (const { area, root } of candidates) {
+    if (!root) continue;
+    const rel = toRel(absPath, root);
+    if (rel !== null) return { area, rel };
+  }
+  return null;
+}
+
+export function journalPath(repoDir: string): string {
+  return path.join(repoDir, TOMBSTONES_FILE);
+}
+
+/** Read the journal. A missing or unreadable journal is treated as empty. */
+export function loadJournal(repoDir: string): Tombstone[] {
+  try {
+    const p = journalPath(repoDir);
+    if (!fs.existsSync(p)) return [];
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as TombstoneJournal;
+    if (!parsed || !Array.isArray(parsed.entries)) return [];
+    return parsed.entries.filter(
+      (e) => e && typeof e.rel === 'string' && typeof e.area === 'string' && typeof e.deletedAt === 'number'
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** Write the journal atomically, pruning old and excess entries. */
+export function saveJournal(repoDir: string, entries: Tombstone[]): void {
+  const cutoff = Date.now() - RETENTION_MS;
+  const pruned = entries
+    .filter((e) => e.deletedAt >= cutoff)
+    .sort((a, b) => a.deletedAt - b.deletedAt)
+    .slice(-MAX_ENTRIES);
+  const journal: TombstoneJournal = { version: 1, entries: pruned };
+  const tmp = journalPath(repoDir) + '.tmp.' + process.pid;
+  try {
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(journal, null, 2));
+    fs.renameSync(tmp, journalPath(repoDir));
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+export interface RecordResult {
+  tombstone: Tombstone;
+  repoRemoved: boolean;
+}
+
+/** Record a deletion by (area, rel): append tombstone + remove the repo copy. */
+export function recordDeletionByArea(
+  repoDir: string,
+  machineId: string,
+  area: SyncArea,
+  rel: string,
+  existing: Tombstone[]
+): RecordResult | null {
+  if (!rel) return null;
+
+  // Deduplicate: the same path may be reported twice before the next commit
+  const already = existing.some((e) => e.area === area && e.rel === rel);
+  const tombstone: Tombstone = {
+    area,
+    rel,
+    deletedAt: Date.now(),
+    machineId,
+  };
+  if (!already) existing.push(tombstone);
+
+  let repoRemoved = false;
+  const rp = path.join(repoDir, repoPathFor(area, rel));
+  try {
+    if (fs.existsSync(rp)) {
+      fs.unlinkSync(rp);
+      repoRemoved = true;
+    }
+  } catch { /* the file is gone either way; git records the deletion */ }
+
+  return { tombstone, repoRemoved };
+}
+
+/**
+ * Record a local deletion: drop the repo copy and append a tombstone.
+ * The repo copy MUST be removed before the repo→local pass runs, otherwise
+ * mergeCopyFile() would restore the file we just deleted.
+ * Returns null when the path does not belong to any synced area.
+ */
+export function recordDeletion(
+  repoDir: string,
+  machineId: string,
+  absPath: string,
+  roots: SyncRoots,
+  existing: Tombstone[]
+): RecordResult | null {
+  const cls = classifyPath(absPath, roots);
+  if (!cls) return null;
+  return recordDeletionByArea(repoDir, machineId, cls.area, cls.rel, existing);
+}
+
+export interface ApplyResult {
+  /** Local files deleted because of a tombstone. */
+  deleted: string[];
+  /** True when the safety valve stopped the batch (nothing was applied). */
+  throttled: boolean;
+  /** Tombstones not yet applied on this machine (incl. offline-skipped). */
+  pendingCount: number;
+  /** Tombstones created before this machine started — per the user's rule
+   *  ("deletions made while a machine was offline do not take effect") they
+   *  are reported but never applied automatically. */
+  skippedOffline: number;
+}
+
+/**
+ * Apply tombstones this machine has not applied yet, with two guards:
+ *  1. Offline gate — only tombstones created at/after `startupTime` are applied.
+ *     A deletion that happened while this machine was off is reported, not applied.
+ *  2. Recreate guard — if the local file exists again with an mtime newer than
+ *     the deletion, the user recreated it on purpose; keep it.
+ * Per-machine markers live in `state.appliedTombstones` (local, not committed).
+ */
+export function applyJournal(
+  repoDir: string,
+  state: { appliedTombstones?: string[] },
+  roots: SyncRoots,
+  maxPerCycle: number,
+  startupTime: number
+): ApplyResult {
+  const result: ApplyResult = { deleted: [], throttled: false, pendingCount: 0, skippedOffline: 0 };
+  const applied = new Set(state.appliedTombstones ?? []);
+  const pendingAll = loadJournal(repoDir).filter((e) => !applied.has(tombstoneKey(e)));
+  result.pendingCount = pendingAll.length;
+  if (pendingAll.length === 0) return result;
+
+  const pending = pendingAll.filter((e) => e.deletedAt >= startupTime);
+  result.skippedOffline = pendingAll.length - pending.length;
+  if (pending.length === 0) return result;
+
+  // Safety valve: a huge batch usually means a tombstone storm, not user intent.
+  if (pending.length > maxPerCycle) {
+    result.throttled = true;
+    return result;
+  }
+
+  for (const entry of pending) {
+    const local = localPathFor(entry.area, entry.rel, roots);
+    applied.add(tombstoneKey(entry));
+    if (!local) continue;
+    try {
+      if (fs.existsSync(local)) {
+        // Recreate guard: file reappeared after the deletion → keep it.
+        let mtime = 0;
+        try { mtime = fs.statSync(local).mtimeMs; } catch { /* treat as old */ }
+        if (mtime > entry.deletedAt) continue;
+        fs.unlinkSync(local);
+        result.deleted.push(entry.rel);
+      }
+    } catch { /* file already gone or locked — marker is set either way */ }
+  }
+
+  state.appliedTombstones = Array.from(applied);
+  return result;
+}
+
+/**
+ * Find the newest commit that still contained a path, so it can be restored.
+ * Returns the commit hash, or null when git has no record of the path.
+ */
+export function findLastCommitWithFile(repoDir: string, repoRelPath: string, gitRun: (cwd: string, args: string[]) => { exitCode: number; stdout: string }): string | null {
+  const res = gitRun(repoDir, [
+    'log', '--all', '-1', '--format=%H', '--', repoRelPath.replace(/\\/g, '/'),
+  ]);
+  if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+  return res.stdout.trim().split('\n')[0];
+}
+
+// ============================================================
+// Persistent manifest — detects deletions made while OpenCode was off
+// ============================================================
+// The watcher only sees deletions that happen while it runs. A manifest of
+// local files (path→sha256) persisted in .git/opencode-sync/ lets a FULL sync
+// cycle diff disk against the last known state and record tombstones for files
+// that disappeared offline. Stored inside .git/ → never committed.
+
+export interface Manifest {
+  version: 1;
+  /** key = "<area>:<rel>" → sha256 of file content */
+  files: Record<string, string>;
+}
+
+const MANIFEST_FILE = 'manifest.json';
+
+export function manifestPath(repoDir: string): string {
+  const gitStateDir = path.join(repoDir, '.git', 'opencode-sync');
+  if (fs.existsSync(gitStateDir)) return path.join(gitStateDir, MANIFEST_FILE);
+  return path.join(repoDir, MANIFEST_FILE);
+}
+
+/** Load the manifest; null when absent or corrupt (first run → build baseline). */
+export function loadManifest(repoDir: string): Manifest | null {
+  try {
+    const p = manifestPath(repoDir);
+    if (!fs.existsSync(p)) return null;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Manifest;
+    if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Save the manifest atomically. */
+export function saveManifest(repoDir: string, files: Record<string, string>): void {
+  const manifest: Manifest = { version: 1, files };
+  const tmp = manifestPath(repoDir) + '.tmp.' + process.pid;
+  try {
+    fs.mkdirSync(path.dirname(manifestPath(repoDir)), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(manifest));
+    fs.renameSync(tmp, manifestPath(repoDir));
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+export function manifestKey(area: SyncArea, rel: string): string {
+  return `${area}:${rel}`;
+}
+
+/**
+ * Scan a local directory recursively and return "<rel>" → sha256 for every
+ * file that passes the exclude patterns. Used for workspace and plugins areas.
+ */
+export function scanAreaFiles(
+  root: string,
+  hashFile: (absPath: string) => string,
+  isExcluded: (rel: string) => boolean
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!root || !fs.existsSync(root)) return out;
+
+  function scan(dir: string): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // inaccessible directory
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        if (isExcluded(rel + '/')) continue;
+        scan(full);
+      } else if (entry.isFile()) {
+        if (isExcluded(rel)) continue;
+        try {
+          out[rel] = hashFile(full);
+        } catch { /* unreadable file — skip */ }
+      }
+    }
+  }
+
+  scan(root);
+  return out;
+}
+
+// ============================================================
+// Restore — git history is the only copy of deleted content
+// ============================================================
+
+export interface RestoreOutcome {
+  ok: boolean;
+  message: string;
+}
+
+/**
+ * Resolve a user-supplied path (local absolute/relative path OR repo-relative
+ * path like "workspace/foo.ts") onto (area, rel).
+ */
+export function resolveRestoreTarget(
+  input: string,
+  roots: SyncRoots
+): { area: SyncArea; rel: string } | null {
+  const trimmed = input.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!trimmed) return null;
+
+  // Repo-relative forms first (unambiguous)
+  if (trimmed.startsWith('workspace/')) return { area: 'workspace', rel: trimmed.slice('workspace/'.length) };
+  if (trimmed.startsWith('configs/plugins/')) return { area: 'plugins', rel: trimmed.slice('configs/plugins/'.length) };
+  if (trimmed.startsWith('configs/')) return { area: 'configs', rel: trimmed.slice('configs/'.length) };
+  if (trimmed.startsWith('sessions/')) return { area: 'sessions', rel: trimmed.slice('sessions/'.length) };
+
+  // Local path forms
+  const abs = path.isAbsolute(input) ? input : path.resolve(input);
+  return classifyPath(abs, roots);
+}
+
+/**
+ * Restore a deleted file: check it out of the last commit that had it, copy it
+ * back to the local location, and drop its tombstones from the journal.
+ * The restored file is committed by the next sync cycle (or immediately when
+ * `commit` is provided).
+ */
+export function restoreFile(
+  repoDir: string,
+  input: string,
+  roots: SyncRoots,
+  gitRun: (cwd: string, args: string[]) => { exitCode: number; stdout: string; stderr?: string }
+): RestoreOutcome {
+  const target = resolveRestoreTarget(input, roots);
+  if (!target) {
+    return { ok: false, message: `Cannot resolve path to a synced area: ${input}` };
+  }
+
+  const repoRel = repoPathFor(target.area, target.rel).replace(/\\/g, '/');
+  const commit = findLastCommitWithFile(repoDir, repoRel, gitRun);
+  if (!commit) {
+    return { ok: false, message: `Git history has no record of "${repoRel}" — nothing to restore` };
+  }
+
+  // 1. Restore inside the repo working tree
+  const checkout = gitRun(repoDir, ['checkout', commit, '--', repoRel]);
+  if (checkout.exitCode !== 0) {
+    return { ok: false, message: `git checkout failed for ${repoRel}: ${(checkout.stderr || '').trim() || 'exit ' + checkout.exitCode}` };
+  }
+
+  // 2. Copy repo copy back to the local location
+  const local = localPathFor(target.area, target.rel, roots);
+  if (!local) {
+    return { ok: true, message: `Restored in repo (${repoRel}); local area root unknown — copy manually if needed` };
+  }
+  const repoCopy = path.join(repoDir, repoRel);
+  try {
+    if (fs.existsSync(local)) {
+      return { ok: true, message: `File already exists locally (${local}); repo copy restored at ${repoRel}` };
+    }
+    fs.mkdirSync(path.dirname(local), { recursive: true });
+    fs.copyFileSync(repoCopy, local);
+  } catch (err) {
+    return { ok: false, message: `Restored in repo but local copy failed: ${(err as Error).message}` };
+  }
+
+  // 3. Drop tombstones for this path — the deletion is undone
+  try {
+    const journal = loadJournal(repoDir);
+    const kept = journal.filter((e) => !(e.area === target.area && e.rel === target.rel));
+    if (kept.length !== journal.length) saveJournal(repoDir, kept);
+  } catch { /* journal cleanup is best-effort */ }
+
+  return { ok: true, message: `Restored ${target.rel} from ${commit.slice(0, 8)} — local: ${local}` };
+}

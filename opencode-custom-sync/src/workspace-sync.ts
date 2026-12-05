@@ -54,8 +54,9 @@ const PLUGIN_DIR_EXCLUDES = [
 
 /**
  * Build combined exclude patterns.
+ * Exported for the deletion manifest scan (deletions.ts flow in sync-engine).
  */
-function buildExcludes(config: SyncConfig): string[] {
+export function buildExcludes(config: SyncConfig): string[] {
   const excludes = [...ALWAYS_EXCLUDE];
   if (config.tracks.workspace) {
     for (const p of config.tracks.workspace.exclude) {
@@ -71,8 +72,9 @@ function buildExcludes(config: SyncConfig): string[] {
 /**
  * Recursively list all files in a directory.
  * Returns relative paths (forward slashes).
+ * Exported for the deletion manifest scan.
  */
-function listFiles(dir: string, baseDir: string, excludes: string[]): string[] {
+export function listFiles(dir: string, baseDir: string, excludes: string[]): string[] {
   const files: string[] = [];
 
   function scan(currentDir: string): void {
@@ -307,7 +309,7 @@ export function syncWorkspace(
  * from ~/.config/opencode/plugins/, and this directory is synced like the workspace.
  *  - repo→local uses conflict-safe merge (local edits are never blindly overwritten)
  *  - local→repo skips identical files (no mtime churn, no commit spam)
- * M7 applies here too: deletions are not propagated.
+ * Deletions ARE propagated now: tombstones.json journal + git history (deletions.ts).
  */
 export function syncPluginsDir(
   configDir: string,

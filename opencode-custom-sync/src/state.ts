@@ -142,15 +142,26 @@ export function loadSyncState(repoDir: string, configDir: string): SyncState {
   try {
     if (fs.existsSync(statePath)) {
       const content = fs.readFileSync(statePath, 'utf8');
-      const state = JSON.parse(content) as SyncState;
+      const raw = JSON.parse(content) as Partial<SyncState>;
 
       // P1-8: Validate version — warn but continue
-      if (state.version !== SYNC_STATE_VERSION) {
+      if (raw.version !== SYNC_STATE_VERSION) {
         console.log('[warn] State version mismatch: expected ' +
-          SYNC_STATE_VERSION + ', got ' + state.version);
+          SYNC_STATE_VERSION + ', got ' + String(raw.version));
       }
 
-      return state;
+      // Normalize: a state file from an older version (or a hand-edited one) may
+      // lack fields the sync cycle writes into. Without this, `state.hashes[k]=`
+      // and `state.pendingChanges.slice()` throw TypeError and kill the cycle.
+      return {
+        version: typeof raw.version === 'number' ? raw.version : SYNC_STATE_VERSION,
+        lastSync: typeof raw.lastSync === 'number' ? raw.lastSync : 0,
+        machineId: typeof raw.machineId === 'string' && raw.machineId ? raw.machineId : getMachineId(configDir),
+        hashes: raw.hashes && typeof raw.hashes === 'object' ? raw.hashes : {},
+        remoteCommit: typeof raw.remoteCommit === 'string' ? raw.remoteCommit : undefined,
+        pendingChanges: Array.isArray(raw.pendingChanges) ? raw.pendingChanges : [],
+        appliedTombstones: Array.isArray(raw.appliedTombstones) ? raw.appliedTombstones : [],
+      };
     }
   } catch (err) {
     // P1-8: Corrupt JSON — save for debugging, return fresh state
@@ -170,6 +181,7 @@ export function loadSyncState(repoDir: string, configDir: string): SyncState {
     machineId: getMachineId(configDir),
     hashes: {},
     pendingChanges: [],
+    appliedTombstones: [],
   };
 }
 
@@ -203,6 +215,7 @@ export function saveSyncState(repoDir: string, state: SyncState): void {
       hashes: state.hashes,
       remoteCommit: state.remoteCommit,
       pendingChanges: state.pendingChanges.slice(0, 100),
+      appliedTombstones: (state.appliedTombstones ?? []).slice(-500),
     };
 
     // Atomic write: write to tmp, then rename (atomic on same filesystem)
@@ -262,12 +275,17 @@ export function getSyncStatus(repoDir: string, configDir?: string): {
     const res1 = git(repoDir, ['status', '--porcelain']);
     hasUncommitted = res1.exitCode === 0 && res1.stdout.length > 0;
 
-    // Check unpushed commits (local ahead of upstream) — avoid duplicate rev-list call
+    // Check unpushed commits (local ahead of upstream)
     const branch = git(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    if (branch.exitCode === 0 && branch.stdout) {
-      const upstreamCount = git(repoDir, ['rev-list', '--count', `@{upstream}..${branch.stdout}`]);
-      hasUnpushed = upstreamCount.exitCode !== 0 ||
-        parseInt(upstreamCount.stdout, 10) > 0;
+    if (branch.exitCode === 0 && branch.stdout && branch.stdout !== 'HEAD') {
+      // Bug 6: only report "unpushed" when an upstream actually exists.
+      // Previously a missing upstream made rev-list fail and we reported true.
+      const hasUpstream = git(repoDir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']);
+      if (hasUpstream.exitCode === 0 && hasUpstream.stdout) {
+        const upstreamCount = git(repoDir, ['rev-list', '--count', '@{upstream}']);
+        hasUnpushed = upstreamCount.exitCode === 0 && parseInt(upstreamCount.stdout, 10) > 0;
+      }
+      // no upstream → nothing is tracked anywhere; report false, not a lie
     } else {
       // No HEAD — git might not be initialized
       gitAvailable = false;

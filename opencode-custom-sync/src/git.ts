@@ -20,29 +20,34 @@ let _cachedGit: string | null = null;
 export function findGit(): string {
   if (_cachedGit) return _cachedGit;
 
-  // 1. Check common Windows paths (order matters: user-installed first)
-  const winPaths = [
-    'C:\\Program Files\\Git\\cmd\\git.exe',
-    'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
-    'C:\\Program Files\\Git\\bin\\git.exe',
-    'D:\\Programs\\Git\\cmd\\git.exe',
-    'E:\\Program Files\\Git\\cmd\\git.exe',
-  ];
-  for (const p of winPaths) {
-    if (fs.existsSync(p)) {
-      _cachedGit = p;
-      return p;
-    }
-  }
+  const exe = process.platform === 'win32' ? '.exe' : '';
 
-  // 2. Check PATH
+  // Bug 4 fix: PATH comes FIRST. Hardcoded drive-letter paths (D:, E:) used to
+  // shadow whatever git the user actually installed and could pick the wrong
+  // binary on another machine. Hardcoded locations are now a last resort.
+  // 1. Check PATH
   const envPath = process.env.PATH || '';
-  const pathDirs = envPath.split(path.delimiter);
-  for (const dir of pathDirs) {
-    const candidate = path.join(dir, `git${process.platform === 'win32' ? '.exe' : ''}`);
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, `git${exe}`);
     if (fs.existsSync(candidate)) {
       _cachedGit = candidate;
       return candidate;
+    }
+  }
+
+  // 2. Windows: common install locations (no exotic drive letters)
+  if (process.platform === 'win32') {
+    const winPaths = [
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+      'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+      'C:\\Program Files\\Git\\bin\\git.exe',
+    ];
+    for (const p of winPaths) {
+      if (fs.existsSync(p)) {
+        _cachedGit = p;
+        return p;
+      }
     }
   }
 

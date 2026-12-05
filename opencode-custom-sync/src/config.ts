@@ -63,12 +63,10 @@ function buildWatchPaths(
 ): string[] {
   const dirs: string[] = [];
 
-  if (tracks.configs) {
-    dirs.push(openCodeDir); // opencode.json location
-  }
-
-  if (tracks.secrets) {
-    dirs.push(openCodeDir); // secrets usually near configs
+  // Bug 5: configs and secrets both watch openCodeDir — pushing it twice made
+  // fs.watch attach two handlers to the same directory. Deduplicate.
+  if (tracks.configs || tracks.secrets) {
+    dirs.push(openCodeDir); // opencode.json location + secrets next to configs
   }
 
   if (tracks.sessions && tracks.sessionsDir) {
@@ -142,6 +140,10 @@ export function loadConfig(
       enabled: true,
       scanInterval: '2m',
     },
+    deletions: {
+      enabled: true,
+      maxPerCycle: 100,
+    },
     autoPull: true,
     autoPush: true,
   };
@@ -196,6 +198,14 @@ export function loadConfig(
       // L2: accept both string ("30s") and number (ms) scan intervals
       if (typeof pc.scanInterval === 'string' || typeof pc.scanInterval === 'number') {
         defaults.polling.scanInterval = pc.scanInterval;
+      }
+    }
+
+    if (userConfig.deletions && typeof userConfig.deletions === 'object') {
+      const dc = userConfig.deletions as Record<string, unknown>;
+      if (dc.enabled !== undefined) defaults.deletions.enabled = !!dc.enabled;
+      if (typeof dc.maxPerCycle === 'number' && dc.maxPerCycle > 0) {
+        defaults.deletions.maxPerCycle = Math.floor(dc.maxPerCycle);
       }
     }
 
