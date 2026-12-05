@@ -13,7 +13,7 @@ param(
 
     [string]$GithubToken = $env:SYNC_GITHUB_TOKEN,
 
-    [string]$PluginDir = "$env:USERPROFILE\opencode-custom-sync",
+    [string]$PluginDir = "$env:USERPROFILE\OneDrive\Документы\Проект по умолчанию\opencode-custom-sync",
 
     [switch]$Force
 )
