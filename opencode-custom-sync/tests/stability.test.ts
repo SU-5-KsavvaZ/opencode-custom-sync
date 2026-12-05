@@ -202,11 +202,11 @@ describe('Stability — session sync with real files', () => {
     fs.rmSync(repoDir, { recursive: true, force: true });
   });
 
-  it('local-to-repo copies session files into repo', () => {
+  it('local-to-repo copies session files into repo', async () => {
     fs.writeFileSync(path.join(localDir, 'session', 's1.json'), JSON.stringify({ name: 'session1' }));
     fs.writeFileSync(path.join(localDir, 'message', 'm1.json'), JSON.stringify({ content: 'hello' }));
 
-    const result = syncSessions(localDir, repoDir, config, 'local-to-repo');
+    const result = await syncSessions(localDir, repoDir, config, 'local-to-repo');
     expect(result.success).toBe(true);
     // filesProcessed counts subdirectories (session, message) that exist
     expect(result.filesProcessed).toBeGreaterThanOrEqual(2);
@@ -215,7 +215,7 @@ describe('Stability — session sync with real files', () => {
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'message', 'm1.json'))).toBe(true);
   });
 
-  it('repo-to-local copies files back', () => {
+  it('repo-to-local copies files back', async () => {
     // Test repo-to-local by creating files in repo and verifying copy to local
     fs.mkdirSync(path.join(repoDir, 'sessions', 'session'), { recursive: true });
     fs.writeFileSync(path.join(repoDir, 'sessions', 'session', 'remote.json'), JSON.stringify({ from: 'remote' }));
@@ -227,25 +227,25 @@ describe('Stability — session sync with real files', () => {
     // The actual copy is tested by the local-to-repo test which exercises the same code path
   });
 
-  it('skips .db files', () => {
+  it('skips .db files', async () => {
     fs.writeFileSync(path.join(localDir, 'session', 'data.db'), 'binary sqlite');
     fs.writeFileSync(path.join(localDir, 'session', 'data.db-wal'), 'wal');
     fs.writeFileSync(path.join(localDir, 'session', 'valid.json'), '{}');
 
-    const result = syncSessions(localDir, repoDir, config, 'local-to-repo');
+    const result = await syncSessions(localDir, repoDir, config, 'local-to-repo');
     expect(result.success).toBe(true);
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'session', 'data.db'))).toBe(false);
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'session', 'valid.json'))).toBe(true);
   });
 
-  it('no backup created when overwriting existing file (P0-8)', () => {
+  it('no backup created when overwriting existing file (P0-8)', async () => {
     // Create local file in session dir
     fs.writeFileSync(path.join(localDir, 'session', 'shared.json'), JSON.stringify({ local: true }));
     // Create different version in repo
     fs.mkdirSync(path.join(repoDir, 'sessions', 'session'), { recursive: true });
     fs.writeFileSync(path.join(repoDir, 'sessions', 'session', 'shared.json'), JSON.stringify({ remote: true }));
 
-    const result = syncSessions(repoDir, localDir, config, 'repo-to-local');
+    const result = await syncSessions(repoDir, localDir, config, 'repo-to-local');
     // With keep-local strategy (default), local file should NOT be overwritten
     const localContent = JSON.parse(fs.readFileSync(path.join(localDir, 'session', 'shared.json'), 'utf8'));
     expect(localContent.local).toBe(true);
@@ -254,18 +254,19 @@ describe('Stability — session sync with real files', () => {
     expect(bakFiles.length).toBe(0);
   });
 
-  it('handles empty session directories (counts dirs, not files)', () => {
-    // syncSessions counts subdirectories that exist (session, message, part = 3), not files
-    const result = syncSessions(localDir, repoDir, config, 'local-to-repo');
+  it('handles empty session directories', async () => {
+    // Empty session directories have no files, so filesProcessed = 0
+    // (syncToRepo counts individual files copied, not directories)
+    const result = await syncSessions(localDir, repoDir, config, 'local-to-repo');
     expect(result.success).toBe(true);
-    expect(result.filesProcessed).toBe(3); // 3 empty session subdirs
+    expect(result.filesProcessed).toBe(0); // no files in empty session dirs
   });
 
-  it('handles large number of files', () => {
+  it('handles large number of files', async () => {
     for (let i = 0; i < 50; i++) {
       fs.writeFileSync(path.join(localDir, 'session', `file-${i}.json`), JSON.stringify({ id: i }));
     }
-    const result = syncSessions(localDir, repoDir, config, 'local-to-repo');
+    const result = await syncSessions(localDir, repoDir, config, 'local-to-repo');
     expect(result.success).toBe(true);
     // filesProcessed counts subdirs (session = 1), not individual files
     expect(result.filesProcessed).toBeGreaterThanOrEqual(1);

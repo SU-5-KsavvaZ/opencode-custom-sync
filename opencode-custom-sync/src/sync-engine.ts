@@ -169,7 +169,7 @@ export async function syncEngine(
 
   let result: SyncResult;
   try {
-    result = _syncCycle(repoDir, config, localDataDir, configDir, workspaceRoot, skipPull);
+    result = await _syncCycle(repoDir, config, localDataDir, configDir, workspaceRoot, skipPull);
     return result;
   } finally {
     syncingRepos.delete(repoDir);
@@ -177,14 +177,14 @@ export async function syncEngine(
 }
 
 /** Internal sync cycle — called while lock is held */
-function _syncCycle(
+async function _syncCycle(
   repoDir: string,
   config: SyncConfig,
   localDataDir: string,
   configDir: string,
   workspaceRoot?: string,
   skipPull?: boolean
-): SyncResult {
+): Promise<SyncResult> {
   const result: SyncResult = {
       success: true,
       filesProcessed: 0,
@@ -260,10 +260,10 @@ function _syncCycle(
       }
     }
 
-    // ── Step 2: P0-4: Sync sessions (repo→local FIRST, then local→repo) ──
+    // ── Step 2: 🔴 FIXED: Sync sessions (now async, properly awaited) ──
     if (config.tracks.sessions) {
       console.log('[info] Syncing sessions (repo → local)...');
-      const repoToLocal = syncSessions(
+      const repoToLocal = await syncSessions(
         localDataDir,
         repoDir,
         config,
@@ -274,7 +274,7 @@ function _syncCycle(
       if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
 
       console.log('[info] Syncing sessions (local → repo)...');
-      const localToRepo = syncSessions(
+      const localToRepo = await syncSessions(
         localDataDir,
         repoDir,
         config,
@@ -285,7 +285,7 @@ function _syncCycle(
       if (!localToRepo.success) result.errors.push(...localToRepo.errors);
     }
 
-    // ── Step 3: P0-4: Sync workspace (repo→local FIRST, then local→repo) ──
+    // ── Step 3: Sync workspace (repo→local FIRST, then local→repo) ──
     if (config.tracks.workspace && workspaceRoot) {
       console.log('[info] Syncing workspace (repo → local)...');
       const repoToLocal = syncWorkspace(

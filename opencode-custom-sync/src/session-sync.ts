@@ -5,8 +5,12 @@
 //   🔴1.2  — SQLite files (.db, -wal, -shm) EXCLUDED from sync entirely
 //   🟡3.9  — Replaced blocking spin-wait with async setTimeout backoff
 //   🔵     — Removed unused imports (FileData, Resolution, computeHash)
-//   P0-7   — copyWithRetry is async, callers use await (no more Promise truthy bug)
+//   P0-7   — copyWithRetry is async, all callers properly await it
 //   P0-8   — No .bak files created inside OpenCode directory
+//   🔴     — copyDirRecursive async (was calling async copyWithRetry without await)
+//            copyDirToMaybeExisting async
+//            syncToRepo / syncFromRepo async
+//            syncSessions async — callers must await
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -86,16 +90,18 @@ function matchesExclude(relativePath: string, excludes: string[]): boolean {
 
 /**
  * Recursively copy directory contents, respecting config excludes.
+ * 🔴 FIXED: Now async and properly awaits copyWithRetry.
  */
-function copyDirRecursive(
+async function copyDirRecursive(
   srcDir: string,
   dstDir: string,
   config: SyncConfig,
   errors: string[]
-): void {
+): Promise<number> {
   fs.mkdirSync(dstDir, { recursive: true });
 
   const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  let copied = 0;
 
   for (const entry of entries) {
     const srcPath = path.join(srcDir, entry.name);
@@ -108,27 +114,33 @@ function copyDirRecursive(
     }
 
     if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, dstPath, config, errors);
+      copied += await copyDirRecursive(srcPath, dstPath, config, errors);
     } else if (entry.isFile()) {
       // Skip SQLite files entirely — they cannot be safely synced while OpenCode runs
       if (entry.name.endsWith('.db') || entry.name.endsWith('.db-wal') || entry.name.endsWith('.db-shm')) {
         continue;
       }
-      if (!copyWithRetry(srcPath, dstPath)) {
+      const ok = await copyWithRetry(srcPath, dstPath);
+      if (ok) {
+        copied++;
+      } else {
         errors.push('Failed to copy: ' + srcPath);
       }
     }
   }
+
+  return copied;
 }
 
 /**
  * Sync session files from local to repo directory.
+ * 🔴 FIXED: Now async and properly awaits copyDirRecursive.
  */
-function syncToRepo(
+async function syncToRepo(
   localDir: string,
   repoDir: string,
   config: SyncConfig
-): { copied: number; errors: string[] } {
+): Promise<{ copied: number; errors: string[] }> {
   let copied = 0;
   const errors: string[] = [];
 
@@ -138,8 +150,7 @@ function syncToRepo(
     const dstDir = path.join(repoDir, 'sessions', subDir);
 
     if (fs.existsSync(srcDir)) {
-      copyDirRecursive(srcDir, dstDir, config, errors);
-      copied++;
+      copied += await copyDirRecursive(srcDir, dstDir, config, errors);
     }
   }
 
@@ -149,13 +160,14 @@ function syncToRepo(
 /**
  * Sync session files from repo to local directory.
  * P0-8: No backup files created inside OpenCode directory.
+ * 🔴 FIXED: Now async.
  */
-function syncFromRepo(
+async function syncFromRepo(
   repoDir: string,
   localDir: string,
   config: SyncConfig,
   mergeStrategy: 'updated_at' | 'keep-local' = 'keep-local'
-): { copied: number; errors: string[] } {
+): Promise<{ copied: number; errors: string[] }> {
   let copied = 0;
   const errors: string[] = [];
 
@@ -164,8 +176,7 @@ function syncFromRepo(
     const dstDir = path.join(localDir, subDir);
 
     if (fs.existsSync(srcDir)) {
-      copyDirToMaybeExisting(srcDir, dstDir, config, mergeStrategy, errors);
-      copied++;
+      copied += await copyDirToMaybeExisting(srcDir, dstDir, config, mergeStrategy, errors);
     }
   }
 
@@ -175,18 +186,19 @@ function syncFromRepo(
 /**
  * Copy directory to destination, merging based on strategy.
  * P0-8: No .bak files created inside the OpenCode directory.
- * P0-8: Only backup if hashes differ (skip identical files).
+ * 🔴 FIXED: Now async and properly awaits copyWithRetry.
  */
-function copyDirToMaybeExisting(
+async function copyDirToMaybeExisting(
   srcDir: string,
   dstDir: string,
   config: SyncConfig,
   strategy: 'updated_at' | 'keep-local',
   errors: string[]
-): void {
+): Promise<number> {
   fs.mkdirSync(dstDir, { recursive: true });
 
   const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  let copied = 0;
 
   for (const entry of entries) {
     const srcPath = path.join(srcDir, entry.name);
@@ -198,7 +210,7 @@ function copyDirToMaybeExisting(
     }
 
     if (entry.isDirectory()) {
-      copyDirToMaybeExisting(srcPath, dstPath, config, strategy, errors);
+      copied += await copyDirToMaybeExisting(srcPath, dstPath, config, strategy, errors);
     } else if (entry.isFile()) {
       // Skip SQLite files
       if (entry.name.endsWith('.db') || entry.name.endsWith('.db-wal') || entry.name.endsWith('.db-shm')) {
@@ -218,26 +230,30 @@ function copyDirToMaybeExisting(
           }
         }
         // P0-8: Skip backup — no .bak files inside OpenCode directory
-        // If we need backups, they would go to <dataDir>/.opencode-sync-backups/<ts>/
-        // but for now we just overwrite without backup (safer than bloating dir)
-        if (!copyWithRetry(srcPath, dstPath)) {
+        const ok = await copyWithRetry(srcPath, dstPath);
+        if (ok) {
+          copied++;
+        } else {
           errors.push('Failed to copy: ' + srcPath);
         }
       }
       // If strategy is 'keep-local' and file exists, skip (local wins)
     }
   }
+
+  return copied;
 }
 
 /**
  * Main session sync function.
+ * 🔴 FIXED: Now async — callers must await this function.
  */
-export function syncSessions(
+export async function syncSessions(
   localDir: string,
   repoDir: string,
   config: SyncConfig,
   direction: 'local-to-repo' | 'repo-to-local' = 'local-to-repo'
-): SyncResult {
+): Promise<SyncResult> {
   const result: SyncResult = {
     success: true,
     filesProcessed: 0,
@@ -250,13 +266,13 @@ export function syncSessions(
 
   try {
     if (direction === 'local-to-repo') {
-      const { copied, errors } = syncToRepo(localDir, repoDir, config);
+      const { copied, errors } = await syncToRepo(localDir, repoDir, config);
       result.filesProcessed = copied;
       result.filesUpdated = copied;
       result.errors = errors;
       if (errors.length > 0) result.success = false;
     } else {
-      const { copied, errors } = syncFromRepo(
+      const { copied, errors } = await syncFromRepo(
         repoDir,
         localDir,
         config,

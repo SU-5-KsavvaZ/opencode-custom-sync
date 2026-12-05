@@ -64,8 +64,8 @@ describe('e2e — syncSessions', () => {
     fs.rmSync(repoDir, { recursive: true, force: true });
   });
 
-  it('syncs sessions from local to repo', () => {
-    const result = syncSessions(localDir, repoDir, testConfig, 'local-to-repo');
+  it('syncs sessions from local to repo', async () => {
+    const result = await syncSessions(localDir, repoDir, testConfig, 'local-to-repo');
 
     expect(result.success).toBe(true);
     expect(result.filesProcessed).toBeGreaterThan(0);
@@ -78,9 +78,9 @@ describe('e2e — syncSessions', () => {
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'opencode.db'))).toBe(false);
   });
 
-  it('syncs sessions from repo to local (adds only)', () => {
+  it('syncs sessions from repo to local (adds only)', async () => {
     // First push to repo
-    syncSessions(localDir, repoDir, testConfig, 'local-to-repo');
+    await syncSessions(localDir, repoDir, testConfig, 'local-to-repo');
 
     // Create a new local dir
     const newLocalDir = createTempDir('opencode-sync-new-local');
@@ -92,7 +92,7 @@ describe('e2e — syncSessions', () => {
     );
 
     // Sync from repo (should add existing + new)
-    const result = syncSessions(newLocalDir, repoDir, testConfig, 'repo-to-local');
+    const result = await syncSessions(newLocalDir, repoDir, testConfig, 'repo-to-local');
 
     expect(result.success).toBe(true);
 
