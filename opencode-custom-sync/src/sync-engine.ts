@@ -42,6 +42,53 @@ const NEVER_SYNC_PATTERNS = [
 ];
 
 /**
+ * P0-2: Ensure the sync repo exists and is initialized.
+ * Called once at the start of each sync cycle.
+ * - git init if .git doesn't exist
+ * - Set user.name and user.email (local to repoDir)
+ * - Add origin remote (only if not already set)
+ * - Fetch from origin (for first-time clone)
+ * All git commands use git() with P0-1 auth env vars.
+ */
+function ensureRepo(repoDir: string, repoUrl: string, token: string): void {
+  const gitDir = path.join(repoDir, '.git');
+  const needsInit = !fs.existsSync(gitDir);
+
+  // git config — always run (idempotent)
+  git(repoDir, ['config', 'user.name', 'OpenCode Sync']);
+  git(repoDir, ['config', 'user.email', 'opencode-sync@localhost']);
+
+  if (needsInit) {
+    console.log('[info] Initializing sync repository...');
+    git(repoDir, ['init']);
+  }
+
+  // Add origin if not present
+  const remoteResult = git(repoDir, ['remote', 'get-url', 'origin']);
+  if (remoteResult.exitCode !== 0 || remoteResult.stdout !== repoUrl) {
+    if (remoteResult.exitCode === 0) {
+      git(repoDir, ['remote', 'set-url', 'origin', repoUrl]);
+    } else {
+      gitAuth(repoDir, ['remote', 'add', 'origin', repoUrl], repoUrl, token);
+    }
+    console.log('[info] Origin set to: ' + repoUrl);
+  }
+
+  // Fetch from origin (creates upstream tracking if remote has branches)
+  const fetchResult = gitAuth(repoDir, ['fetch', 'origin', '--all'], repoUrl, token);
+  if (fetchResult.exitCode !== 0 && fetchResult.exitCode !== 1) {
+    // Exit code 128 = remote not found or empty — acceptable for new repo
+    const msg = classifyGitError(fetchResult.stderr, fetchResult.exitCode);
+    if (!msg.includes('Repository not found') && !fetchResult.stderr.includes('did not match any file')) {
+      console.log('[warn] Fetch note: ' + (msg || 'remote unavailable'));
+    }
+  }
+
+  // Create state dir now that .git exists
+  ensureStateDir(repoDir);
+}
+
+/**
  * Check if a relative path should be excluded from sync entirely.
  */
 function isExcluded(relPath: string): boolean {
@@ -151,6 +198,9 @@ function _syncCycle(
   const token = config.auth.token || '';
 
   try {
+    // ── Step -1: P0-2: Ensure repo is initialized ──
+    ensureRepo(repoDir, config.repo.url, token);
+
     // ── Step 0: P0-3: Check for dirty working tree (tracked files only) ──
     // Only check before pull, and skip when skipPull=true (watcher-triggered)
     if (!skipPull) {
@@ -214,8 +264,8 @@ function _syncCycle(
     if (config.tracks.sessions) {
       console.log('[info] Syncing sessions (repo → local)...');
       const repoToLocal = syncSessions(
-        repoDir,
         localDataDir,
+        repoDir,
         config,
         'repo-to-local'
       );
@@ -239,8 +289,8 @@ function _syncCycle(
     if (config.tracks.workspace && workspaceRoot) {
       console.log('[info] Syncing workspace (repo → local)...');
       const repoToLocal = syncWorkspace(
-        repoDir,
         workspaceRoot,
+        repoDir,
         config,
         'repo-to-local'
       );
