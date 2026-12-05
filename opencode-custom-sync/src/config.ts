@@ -193,7 +193,10 @@ export function loadConfig(
     if (userConfig.polling && typeof userConfig.polling === 'object') {
       const pc = userConfig.polling as Record<string, unknown>;
       if (pc.enabled !== undefined) defaults.polling.enabled = !!pc.enabled;
-      if (pc.scanInterval && typeof pc.scanInterval === 'string') defaults.polling.scanInterval = pc.scanInterval;
+      // L2: accept both string ("30s") and number (ms) scan intervals
+      if (typeof pc.scanInterval === 'string' || typeof pc.scanInterval === 'number') {
+        defaults.polling.scanInterval = pc.scanInterval;
+      }
     }
 
     if (userConfig.autoPull !== undefined) defaults.autoPull = !!userConfig.autoPull;

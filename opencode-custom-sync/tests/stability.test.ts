@@ -191,7 +191,8 @@ describe('Stability — session sync with real files', () => {
 
     config = makeConfig();
 
-    // syncSessions looks for session/, message/, part/ subdirectories
+    // session-sync scans localDir recursively for *.json files
+    // (legacy session/message/part layout is still a valid nesting)
     fs.mkdirSync(path.join(localDir, 'session'), { recursive: true });
     fs.mkdirSync(path.join(localDir, 'message'), { recursive: true });
     fs.mkdirSync(path.join(localDir, 'part'), { recursive: true });
@@ -216,15 +217,15 @@ describe('Stability — session sync with real files', () => {
   });
 
   it('repo-to-local copies files back', async () => {
-    // Test repo-to-local by creating files in repo and verifying copy to local
+    // Create file in repo sessions and verify merge-copy into local sessionsDir
     fs.mkdirSync(path.join(repoDir, 'sessions', 'session'), { recursive: true });
     fs.writeFileSync(path.join(repoDir, 'sessions', 'session', 'remote.json'), JSON.stringify({ from: 'remote' }));
-    
-    // Directly test the copyDirToMaybeExisting logic
-    // syncFromRepo uses keep-local strategy (default), which should copy since local is empty
-    // We verify the source exists
-    expect(fs.existsSync(path.join(repoDir, 'sessions', 'session', 'remote.json'))).toBe(true);
-    // The actual copy is tested by the local-to-repo test which exercises the same code path
+
+    const result = await syncSessions(localDir, repoDir, config, 'repo-to-local');
+    expect(result.success).toBe(true);
+    expect(fs.existsSync(path.join(localDir, 'session', 'remote.json'))).toBe(true);
+    const content = JSON.parse(fs.readFileSync(path.join(localDir, 'session', 'remote.json'), 'utf8'));
+    expect(content.from).toBe('remote');
   });
 
   it('skips .db files', async () => {
@@ -245,10 +246,16 @@ describe('Stability — session sync with real files', () => {
     fs.mkdirSync(path.join(repoDir, 'sessions', 'session'), { recursive: true });
     fs.writeFileSync(path.join(repoDir, 'sessions', 'session', 'shared.json'), JSON.stringify({ remote: true }));
 
-    const result = await syncSessions(repoDir, localDir, config, 'repo-to-local');
+    // L6: correct argument order — (localDir, repoDir, config, direction)
+    const result = await syncSessions(localDir, repoDir, config, 'repo-to-local');
     // With keep-local strategy (default), local file should NOT be overwritten
     const localContent = JSON.parse(fs.readFileSync(path.join(localDir, 'session', 'shared.json'), 'utf8'));
     expect(localContent.local).toBe(true);
+    // Conflict is counted, and the remote version is preserved as a conflict copy
+    expect(result.filesConflict).toBe(1);
+    const conflictCopies = fs.readdirSync(path.join(localDir, 'session'))
+      .filter(f => f.includes('.sync-conflict-'));
+    expect(conflictCopies.length).toBe(1);
     // P0-8: No .bak files created
     const bakFiles = fs.readdirSync(path.join(localDir, 'session')).filter(f => f.includes('.bak'));
     expect(bakFiles.length).toBe(0);

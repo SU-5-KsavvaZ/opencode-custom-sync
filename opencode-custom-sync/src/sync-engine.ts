@@ -11,7 +11,12 @@
 //   P0-3   — dirty check only on tracked files, skip when skipPull=true
 //   P0-4   — pull --rebase --autostash instead of --ff-only
 //   P0-4   — repo→local before local→repo (don't overwrite new remote files)
-//   P0-4   — propagate deletions
+//   M7     — deletions are NOT propagated (documented limitation; would cause
+//            delete/restore churn between machines without tombstones)
+//   C3     — sessions synced from config.tracks.sessionsDir (recursive *.json)
+//   C4     — secrets decrypt repo→local (restore on new machine)
+//   M3     — single state object per cycle; remoteCommit persisted at step 7
+//   M5     — .env re-encrypted only when its plaintext hash changed
 //   P0-5   — configs from configDir, not dataDir
 //   P0-5   — sessionsDir from config, not hardcoded
 //   P0-6   — *.enc NO LONGER in gitignore (encrypted files must be committed)
@@ -22,24 +27,16 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import type { SyncConfig, SyncResult } from './types.js';
 import { syncSessions } from './session-sync.js';
 import { syncWorkspace } from './workspace-sync.js';
 import { loadSyncState, saveSyncState, ensureStateDir } from './state.js';
 import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js';
-import { encrypt } from './crypto.js';
+import { encrypt, decrypt } from './crypto.js';
 
 /** Prevent concurrent syncEngine calls for the same repoDir */
 const syncingRepos = new Set<string>();
-
-/** Files/directories to never sync (SQLite internals, etc.) */
-const NEVER_SYNC_PATTERNS = [
-  /.+\.db$/,
-  /.+\.db-wal$/,
-  /.+\.db-shm$/,
-  /\.git\//,
-  /node_modules\//,
-];
 
 /**
  * P0-2: Ensure the sync repo exists and is initialized.
@@ -90,16 +87,6 @@ function ensureRepo(repoDir: string, repoUrl: string, token: string): void {
 }
 
 /**
- * Check if a relative path should be excluded from sync entirely.
- */
-function isExcluded(relPath: string): boolean {
-  for (const pat of NEVER_SYNC_PATTERNS) {
-    if (pat.test(relPath)) return true;
-  }
-  return false;
-}
-
-/**
  * Classify git error output into human-readable messages.
  * P1-8: Fixed false positives — match exact phrases, not substrings
  * (e.g., commit hash containing "403" no longer triggers auth error).
@@ -138,6 +125,11 @@ function classifyGitError(stderr: string, exitCode: number): string {
   // Return first meaningful line of stderr
   const lines = stderr.split('\n').filter(l => l.trim());
   return lines.length > 0 ? lines[0] : `Git exited with code ${exitCode}`;
+}
+
+/** SHA-256 hex digest of a UTF-8 string (used for .env change detection, M5) */
+function sha256hex(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
 /**
@@ -198,6 +190,10 @@ async function _syncCycle(
 
   const token = config.auth.token || '';
 
+  // M3: single state object for the whole cycle — remoteCommit set after pull
+  // and persisted once at the end (step 7)
+  const state = loadSyncState(repoDir, configDir);
+
   try {
     // ── Step -1: P0-2: Ensure repo is initialized ──
     ensureRepo(repoDir, config.repo.url, token);
@@ -253,36 +249,43 @@ async function _syncCycle(
         console.log('[info] Pull successful.');
       }
 
-      // Update remote commit tracking
+      // Update remote commit tracking (M3: persisted with the cycle's state)
       const currentCommit = getCurrentCommit(repoDir);
       if (currentCommit) {
-        const state = loadSyncState(repoDir, configDir);
         state.remoteCommit = currentCommit;
       }
     }
 
-    // ── Step 2: 🔴 FIXED: Sync sessions (now async, properly awaited) ──
+    // ── Step 2: C3: Sync sessions from the configured sessionsDir ──
+    // (P0-5: sessionsDir comes from config, NOT localDataDir. OpenCode v2
+    // stores native sessions in SQLite — excluded; JSON sessions from plugins
+    // like @tarquinen/opencode-dcp live under <sessionsDir>/plugin/dcp/*.json)
     if (config.tracks.sessions) {
+      const sessionsDir = config.tracks.sessionsDir || localDataDir;
+
       console.log('[info] Syncing sessions (repo → local)...');
       const repoToLocal = await syncSessions(
-        localDataDir,
+        sessionsDir,
         repoDir,
         config,
         'repo-to-local'
       );
       result.filesProcessed += repoToLocal.filesProcessed;
       result.filesUpdated += repoToLocal.filesUpdated;
+      result.filesSkipped += repoToLocal.filesSkipped;
+      result.filesConflict += repoToLocal.filesConflict;
       if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
 
       console.log('[info] Syncing sessions (local → repo)...');
       const localToRepo = await syncSessions(
-        localDataDir,
+        sessionsDir,
         repoDir,
         config,
         'local-to-repo'
       );
       result.filesProcessed += localToRepo.filesProcessed;
       result.filesUpdated += localToRepo.filesUpdated;
+      result.filesSkipped += localToRepo.filesSkipped;
       if (!localToRepo.success) result.errors.push(...localToRepo.errors);
     }
 
@@ -297,6 +300,8 @@ async function _syncCycle(
       );
       result.filesProcessed += repoToLocal.filesProcessed;
       result.filesUpdated += repoToLocal.filesUpdated;
+      result.filesSkipped += repoToLocal.filesSkipped;
+      result.filesConflict += repoToLocal.filesConflict;
       if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
 
       console.log('[info] Syncing workspace (local → repo)...');
@@ -308,6 +313,7 @@ async function _syncCycle(
       );
       result.filesProcessed += localToRepo.filesProcessed;
       result.filesUpdated += localToRepo.filesUpdated;
+      result.filesSkipped += localToRepo.filesSkipped;
       if (!localToRepo.success) result.errors.push(...localToRepo.errors);
     } else if (config.tracks.workspace && !workspaceRoot) {
       console.log('[warn] workspace tracking enabled but no workspaceRoot provided. Skipping.');
@@ -330,16 +336,60 @@ async function _syncCycle(
       }
     }
 
-    // ── Step 5: P0-6: Sync secrets (local→repo, encrypted; *.enc IS committed) ──
+    // ── Step 5: Secrets ──
+    // C4: repo→local decryption (restores .env on a new machine)
+    // M5: skip re-encryption when plaintext hash unchanged (no commit spam)
+    // P0-6: *.enc IS committed (not in gitignore)
     if (config.tracks.secrets && config.encryption.key) {
       const envPath = path.join(configDir, '.env'); // P0-5: read from configDir
-      if (fs.existsSync(envPath)) {
+      const encPath = path.join(repoDir, 'secrets', '.env.enc');
+      const envHashKey = 'secrets/.env';
+      let secretsConflict = false;
+
+      // C4: repo → local
+      if (fs.existsSync(encPath)) {
+        let remotePlain: string | null = null;
+        try {
+          remotePlain = decrypt(fs.readFileSync(encPath, 'utf8'), config.encryption.key).toString('utf8');
+        } catch (err) {
+          const msg = 'Secrets: failed to decrypt repo secrets/.env.enc — ' + (err as Error).message;
+          console.log('[warn] ' + msg);
+          result.errors.push(msg);
+        }
+        if (remotePlain !== null) {
+          if (!fs.existsSync(envPath)) {
+            try {
+              fs.mkdirSync(configDir, { recursive: true });
+              fs.writeFileSync(envPath, remotePlain);
+              state.hashes[envHashKey] = sha256hex(remotePlain);
+              result.filesProcessed++;
+              result.filesUpdated++;
+            } catch (err) {
+              result.errors.push('Secrets: failed to write local .env — ' + (err as Error).message);
+            }
+          } else if (fs.readFileSync(envPath, 'utf8') !== remotePlain) {
+            // Local differs: keep BOTH versions untouched (local .env and repo
+            // .env.enc); report conflict. Local→repo encryption is skipped this
+            // cycle so the repo version is not silently overwritten.
+            secretsConflict = true;
+            result.filesConflict++;
+            result.errors.push('Secrets: local .env differs from repo version — both kept; resolve manually');
+          }
+        }
+      }
+
+      // local → repo (encrypted). M5: only re-encrypt when content changed.
+      if (!secretsConflict && fs.existsSync(envPath)) {
         const content = fs.readFileSync(envPath, 'utf8');
-        const encrypted = encrypt(content, config.encryption.key);
-        fs.mkdirSync(path.join(repoDir, 'secrets'), { recursive: true });
-        fs.writeFileSync(path.join(repoDir, 'secrets', '.env.enc'), encrypted);
-        result.filesProcessed++;
-        result.filesUpdated++;
+        const hash = sha256hex(content);
+        if (!fs.existsSync(encPath) || state.hashes[envHashKey] !== hash) {
+          const encrypted = encrypt(content, config.encryption.key);
+          fs.mkdirSync(path.join(repoDir, 'secrets'), { recursive: true });
+          fs.writeFileSync(encPath, encrypted);
+          state.hashes[envHashKey] = hash;
+          result.filesProcessed++;
+          result.filesUpdated++;
+        }
       }
     }
 
@@ -388,8 +438,8 @@ async function _syncCycle(
       }
     }
 
-    // ── Step 7: Save state ──
-    const state = loadSyncState(repoDir, configDir);
+    // ── Step 7: Save state (M3: the cycle's state object — remoteCommit and
+    // secrets hash included; saveSyncState stamps lastSync) ──
     saveSyncState(repoDir, state);
 
   } catch (err) {

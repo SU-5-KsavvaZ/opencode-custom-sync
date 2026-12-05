@@ -51,8 +51,9 @@ export interface ConflictConfig {
 
 export interface PollingConfig {
   enabled: boolean;
-  /** Periodic scan interval for catching new files fs.watch misses on Windows. Default: "2m" */
-  scanInterval?: string;
+  /** Periodic scan interval for catching new files fs.watch misses on Windows.
+   *  String ("30s", "2m", "1h") or number (milliseconds). Default: "2m" */
+  scanInterval?: string | number;
 }
 
 /** Result of a sync operation */

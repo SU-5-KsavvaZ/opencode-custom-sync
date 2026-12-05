@@ -10,6 +10,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { SyncConfig, SyncResult } from './types.js';
+import {
+  matchesExclude,
+  pushCopyFile,
+  mergeCopyFile,
+  tallyOutcome,
+  type OnUnresolvable,
+} from './file-sync.js';
 
 /** Files to always exclude from workspace sync */
 const ALWAYS_EXCLUDE = [
@@ -25,6 +32,13 @@ const ALWAYS_EXCLUDE = [
   '.svn/',
   '*.log',
   'opencode-custom-sync/',
+  // L5: transient SQLite sidecar files — never sync (inconsistent snapshots)
+  '*.db-wal',
+  '*.db-shm',
+  // Sync conflict copies must not propagate back into the repo.
+  // N2: pattern must match '<name>.sync-conflict-<ts>' (suffix glob),
+  // not files merely *starting* with '.sync-conflict-'.
+  '*.sync-conflict-*',
 ];
 
 /**
@@ -40,44 +54,8 @@ function buildExcludes(config: SyncConfig): string[] {
   return [...new Set(excludes)];
 }
 
-/**
- * Check if a relative path matches any exclude pattern.
- * Supports: exact match, suffix * glob, directory/ suffix.
- * All patterns normalized to forward-slash relative paths.
- * Fixes: 🟡3.5
- */
-function matchesExclude(relativePath: string, excludes: string[]): boolean {
-  const normalized = relativePath.replace(/\\/g, '/');
-
-  for (const pattern of excludes) {
-    const p = pattern.replace(/\\/g, '/');
-
-    // Directory pattern: "node_modules/" or "./node_modules/"
-    if (p.endsWith('/')) {
-      const dirName = p.replace(/\/$/, '');
-      if (normalized === dirName || normalized.startsWith(dirName + '/')) {
-        return true;
-      }
-      continue;
-    }
-
-    // Glob pattern: "*.exe", "*.log"
-    if (p.startsWith('*')) {
-      const suffix = p.slice(1); // ".exe"
-      // Match by suffix on full relative path OR basename
-      if (normalized.endsWith(suffix)) return true;
-      const baseName = normalized.split('/').pop() || '';
-      if (baseName.endsWith(suffix)) return true;
-    }
-
-    // Exact match (relative path or basename)
-    if (normalized === p) return true;
-    const baseName = normalized.split('/').pop() || '';
-    if (baseName === p) return true;
-  }
-
-  return false;
-}
+// matchesExclude is imported from ./file-sync.js (shared, 🟡3.5-compatible,
+// with added mid-glob support for '*.sync-conflict-*')
 
 /**
  * Recursively list all files in a directory.
@@ -116,16 +94,20 @@ function listFiles(dir: string, baseDir: string, excludes: string[]): string[] {
 
 /**
  * Copy files from source to destination relative paths.
+ * C1: 'merge' mode (repo→local) is conflict-safe — differing local files are
+ * never blindly overwritten; 'push' mode (local→repo) skips identical files.
  */
 function copyFiles(
   srcBase: string,
   dstBase: string,
   files: string[],
-  config: SyncConfig
-): { copied: number; errors: string[] } {
-  let copied = 0;
-  const errors: string[] = [];
+  config: SyncConfig,
+  mode: 'push' | 'merge'
+): { copied: number; skipped: number; conflicts: number; errors: string[] } {
   const excludes = buildExcludes(config);
+  const onUnresolvable: OnUnresolvable = config.conflict?.onUnresolvable ?? 'keep-local';
+  const acc = { copied: 0, skipped: 0, conflicts: 0, errors: 0 };
+  const errors: string[] = [];
 
   for (const relPath of files) {
     const srcFile = path.join(srcBase, relPath);
@@ -134,23 +116,25 @@ function copyFiles(
     // Double-check excludes
     if (matchesExclude(relPath, excludes)) continue;
 
-    try {
-      fs.mkdirSync(path.dirname(dstFile), { recursive: true });
-      const content = fs.readFileSync(srcFile);
-      fs.writeFileSync(dstFile, content);
-      copied++;
-    } catch (err) {
-      errors.push('Failed to copy: ' + relPath + ' -> ' + (err as Error).message);
+    const outcome = mode === 'merge'
+      ? mergeCopyFile(srcFile, dstFile, onUnresolvable)
+      : pushCopyFile(srcFile, dstFile);
+    tallyOutcome(outcome, acc);
+    if (outcome === 'failed') {
+      errors.push('Failed to copy: ' + relPath);
     }
   }
 
-  return { copied, errors };
+  return { copied: acc.copied, skipped: acc.skipped, conflicts: acc.conflicts, errors };
 }
 
 /**
  * Update .gitignore in repo root — manages only our block between markers.
  * Preserves all user-existing content outside the block.
  * Fixes: 🟡3.7
+ * N1: line-based replacement — the old index-based version kept the newline
+ *     terminating the END marker line, so every run appended one blank line
+ *     (spam commits even when nothing else changed).
  */
 function updateGitignore(repoDir: string, config: SyncConfig): void {
   const gitignorePath = path.join(repoDir, '.gitignore');
@@ -161,44 +145,45 @@ function updateGitignore(repoDir: string, config: SyncConfig): void {
     // Sync internals
     '.sync-state.json',
     '.sync-state.lock',
-    '.sync-conflict-*',
+    // N2: matches '<name>.sync-conflict-<ts>' at any depth (git syntax)
+    '*.sync-conflict-*',
     // P0-8: .bak files excluded from sync
     '*.bak',
     '*.bak.*',
   ];
 
   if (config.tracks.workspace) {
-    patterns.push(...config.tracks.workspace.exclude);
+    for (const p of config.tracks.workspace.exclude) {
+      if (!patterns.includes(p)) patterns.push(p);
+    }
   }
 
-  const blockLines = [
-    markerStart,
-    ...patterns,
-    markerEnd,
-  ];
-  const blockContent = blockLines.join('\n') + '\n';
+  const blockLines = [markerStart, ...patterns, markerEnd];
+  const blockText = blockLines.join('\n');
 
-  if (fs.existsSync(gitignorePath)) {
-    // Read existing content
-    const existing = fs.readFileSync(gitignorePath, 'utf8');
-    const startIdx = existing.indexOf(markerStart);
-    const endIdx = existing.indexOf(markerEnd);
-
-    if (startIdx !== -1 && endIdx !== -1) {
-      // Replace existing block
-      fs.writeFileSync(gitignorePath,
-        existing.slice(0, startIdx) +
-        blockContent +
-        existing.slice(endIdx + markerEnd.length)
-      );
-    } else {
-      // Append block (no existing block found)
-      const trailingNewline = existing.endsWith('\n') ? '' : '\n';
-      fs.writeFileSync(gitignorePath, existing + trailingNewline + blockContent);
-    }
-  } else {
+  if (!fs.existsSync(gitignorePath)) {
     // Create new .gitignore with our block
-    fs.writeFileSync(gitignorePath, blockContent);
+    fs.writeFileSync(gitignorePath, blockText + '\n');
+    return;
+  }
+
+  const existing = fs.readFileSync(gitignorePath, 'utf8');
+  const lines = existing.split(/\r?\n/);
+  const startLine = lines.findIndex((l) => l.trim() === markerStart);
+  const endLine = lines.findIndex((l) => l.trim() === markerEnd);
+
+  if (startLine !== -1 && endLine > startLine) {
+    // Replace the managed block in place (idempotent: byte-identical result)
+    const newLines = [
+      ...lines.slice(0, startLine),
+      ...blockLines,
+      ...lines.slice(endLine + 1),
+    ];
+    fs.writeFileSync(gitignorePath, newLines.join('\n'));
+  } else {
+    // Append block (no existing block found, or markers corrupted)
+    const trailingNewline = existing === '' || existing.endsWith('\n') ? '' : '\n';
+    fs.writeFileSync(gitignorePath, existing + trailingNewline + blockText + '\n');
   }
 }
 
@@ -209,36 +194,37 @@ function syncToRepo(
   workspaceDir: string,
   repoDir: string,
   config: SyncConfig
-): { synced: number; errors: string[] } {
+): { synced: number; skipped: number; errors: string[] } {
   const files = listFiles(workspaceDir, workspaceDir, buildExcludes(config));
   const destDir = path.join(repoDir, 'workspace');
 
   // Update .gitignore (marker-based, non-destructive)
   updateGitignore(repoDir, config);
 
-  const { copied, errors } = copyFiles(workspaceDir, destDir, files, config);
+  const { copied, skipped, errors } = copyFiles(workspaceDir, destDir, files, config, 'push');
 
-  return { synced: copied, errors };
+  return { synced: copied, skipped, errors };
 }
 
 /**
  * Sync workspace from repo to local.
+ * C1: conflict-safe merge — local files are never blindly overwritten.
  */
 function syncFromRepo(
   repoDir: string,
   workspaceDir: string,
   config: SyncConfig
-): { synced: number; errors: string[] } {
+): { synced: number; skipped: number; conflicts: number; errors: string[] } {
   const repoWorkspaceDir = path.join(repoDir, 'workspace');
 
   if (!fs.existsSync(repoWorkspaceDir)) {
-    return { synced: 0, errors: [] };
+    return { synced: 0, skipped: 0, conflicts: 0, errors: [] };
   }
 
   const files = listFiles(repoWorkspaceDir, repoWorkspaceDir, buildExcludes(config));
-  const { copied, errors } = copyFiles(repoWorkspaceDir, workspaceDir, files, config);
+  const { copied, skipped, conflicts, errors } = copyFiles(repoWorkspaceDir, workspaceDir, files, config, 'merge');
 
-  return { synced: copied, errors };
+  return { synced: copied, skipped, conflicts, errors };
 }
 
 /**
@@ -272,20 +258,27 @@ export function syncWorkspace(
     }
 
     let synced = 0;
+    let skipped = 0;
+    let conflicts = 0;
     let errors: string[] = [];
 
     if (direction === 'local-to-repo') {
       const res = syncToRepo(workspaceDir, repoDir, config);
       synced = res.synced;
+      skipped = res.skipped;
       errors = res.errors;
     } else {
       const res = syncFromRepo(repoDir, workspaceDir, config);
       synced = res.synced;
+      skipped = res.skipped;
+      conflicts = res.conflicts;
       errors = res.errors;
     }
 
     result.filesProcessed = synced;
     result.filesUpdated = synced;
+    result.filesSkipped = skipped;
+    result.filesConflict = conflicts;
     result.errors = errors;
     if (errors.length > 0) result.success = false;
 

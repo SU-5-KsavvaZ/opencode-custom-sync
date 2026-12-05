@@ -118,10 +118,18 @@ export function startWatcher(
       const currentHash = exists ? fileHash(filePath) : '';
       const prevHash = hashIndex.get(filePath);
 
-      if (!exists || (prevHash !== undefined && prevHash !== currentHash)) {
+      // M4: new files (prevHash === undefined) must fire an 'add' event —
+      // previously they were silently dropped until the next periodic scan.
+      if (!exists) {
         changes.push({
           filePath,
-          eventType: exists ? 'change' : 'delete',
+          eventType: 'delete',
+          timestamp: Date.now(),
+        });
+      } else if (prevHash === undefined || prevHash !== currentHash) {
+        changes.push({
+          filePath,
+          eventType: prevHash === undefined ? 'add' : 'change',
           timestamp: Date.now(),
         });
       }

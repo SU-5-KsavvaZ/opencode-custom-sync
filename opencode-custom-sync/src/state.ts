@@ -38,7 +38,7 @@ export function ensureStateDir(repoDir: string): void {
       '.sync-state.json\n' +
       '.sync-state.lock\n' +
       '.sync-state.lock.*\n' +
-      '.sync-conflict-*\n' +
+      '*.sync-conflict-*\n' +
       '.tools-registered-*\n' +
       '# END opencode-sync\n';
     try {

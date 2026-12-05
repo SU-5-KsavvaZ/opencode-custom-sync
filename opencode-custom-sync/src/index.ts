@@ -6,6 +6,8 @@
 //   🟠1.7  — watcher starts BEFORE initial sync (no lost events)
 //   P0-5   — configDir from plugin config (not dataDir)
 //   P1-1   — WeakSet for tool registration (in-memory, not file-based)
+//   M1     — initial sync is fire-and-forget (setup never blocks startup)
+//   M2     — sync_push also pushes unpushed commits (failed previous push)
 // ============================================================
 
 import { Plugin } from '@opencode/plugin';
@@ -173,8 +175,10 @@ export default Plugin.define({
                 const ps = projectStates.get(stateKey);
                 if (!ps) return { content: 'Plugin not initialized for this directory.' };
                 const status = await getSyncStatus(repoDir, configDir);
-                if (!status.hasUncommitted && status.gitAvailable) {
-                  return { content: 'No uncommitted changes to push.' };
+                // M2: bail out only when there is truly nothing to push —
+                // unpushed commits (e.g. after a failed push) must still be pushed
+                if (status.gitAvailable && !status.hasUncommitted && !status.hasUnpushed) {
+                  return { content: 'Nothing to push: no uncommitted changes and no unpushed commits.' };
                 }
                 // skipPull=true: only commit and push, don't pull first
                 const result = await safeSync(ps, true);
@@ -283,11 +287,13 @@ export default Plugin.define({
       }
 
       // v2 fix: initial sync AFTER watcher started (no lost events)
-      // Auto-trigger initial sync if enabled
+      // M1: fire-and-forget — setup must NOT block OpenCode startup on slow
+      // git operations (network failures can take minutes with spawnSync
+      // timeouts). The watcher is already running, so events are not lost.
       if (config.autoPull || config.autoPush) {
         const ps = projectStates.get(stateKey);
         if (ps) {
-          await safeSync(ps).catch((err) => {
+          void safeSync(ps).catch((err) => {
             _log(`Initial sync error: ${err instanceof Error ? err.message : String(err)}`);
           });
         }

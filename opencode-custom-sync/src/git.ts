@@ -162,19 +162,6 @@ export function hasUncommittedChanges(cwd: string): boolean {
 }
 
 /**
- * Check if there are unpushed commits (local ahead of upstream).
- * Returns true if there are commits not yet pushed.
- */
-export function hasUnpushedCommits(cwd: string, branch: string): boolean {
-  const res = git(cwd, ['rev-list', '--count', `@{upstream}..${branch}`]);
-  if (res.exitCode !== 0) {
-    // No upstream set yet — everything is unpushed
-    return true;
-  }
-  return parseInt(res.stdout, 10) > 0;
-}
-
-/**
  * Get current HEAD commit hash.
  */
 export function getCurrentCommit(cwd: string): string {
