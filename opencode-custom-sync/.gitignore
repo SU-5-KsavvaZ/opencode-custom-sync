@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-v2/
+dist-plugin/
 *.tsbuildinfo
 .opencode/
 .DS_Store

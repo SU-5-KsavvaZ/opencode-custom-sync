@@ -30,7 +30,7 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import type { SyncConfig, SyncResult } from './types.js';
 import { syncSessions } from './session-sync.js';
-import { syncWorkspace } from './workspace-sync.js';
+import { syncWorkspace, syncPluginsDir } from './workspace-sync.js';
 import { loadSyncState, saveSyncState, ensureStateDir } from './state.js';
 import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js';
 import { encrypt, decrypt } from './crypto.js';
@@ -139,7 +139,7 @@ function sha256hex(content: string): string {
  * 3. Pull latest from remote (--rebase, not --ff-only)
  * 4. Sync sessions (repo→local first, then local→repo)
  * 5. Sync workspace (repo→local first, then local→repo)
- * 6. Sync config files (local→repo only)
+ * 6. Sync plugins dir (repo→local first, then local→repo) + config files (local→repo only)
  * 7. Sync secrets (local→repo only, encrypted)
  * 8. Commit and push local changes
  * P0-4: order changed to prevent overwriting new remote files
@@ -321,7 +321,28 @@ async function _syncCycle(
 
     // ── Step 4: P0-5: Sync config files from configDir (not dataDir!) ──
     if (config.tracks.configs) {
-      const configFiles = ['opencode.json', 'opencode.jsonc', 'AGENTS.md'];
+      // Plugins dir: repo→local FIRST (conflict-safe), then local→repo —
+      // same ordering rule as sessions/workspace (P0-4)
+      const onUnresolvable = config.conflict?.onUnresolvable ?? 'keep-local';
+
+      console.log('[info] Syncing plugins dir (repo → local)...');
+      const plugR2L = syncPluginsDir(configDir, repoDir, 'repo-to-local', onUnresolvable);
+      result.filesProcessed += plugR2L.filesProcessed;
+      result.filesUpdated += plugR2L.filesUpdated;
+      result.filesSkipped += plugR2L.filesSkipped;
+      result.filesConflict += plugR2L.filesConflict;
+      if (!plugR2L.success) result.errors.push(...plugR2L.errors);
+
+      console.log('[info] Syncing plugins dir (local → repo)...');
+      const plugL2R = syncPluginsDir(configDir, repoDir, 'local-to-repo');
+      result.filesProcessed += plugL2R.filesProcessed;
+      result.filesUpdated += plugL2R.filesUpdated;
+      result.filesSkipped += plugL2R.filesSkipped;
+      if (!plugL2R.success) result.errors.push(...plugL2R.errors);
+
+      // sync.json holds the sync config for file-loaded plugins (they get no
+      // options from opencode.json); it must travel like the other config files
+      const configFiles = ['opencode.json', 'opencode.jsonc', 'AGENTS.md', 'sync.json'];
       for (const configFile of configFiles) {
         const src = path.join(configDir, configFile);
         const dst = path.join(repoDir, 'configs', configFile);

@@ -10,7 +10,15 @@
 //   M2     — sync_push also pushes unpushed commits (failed previous push)
 // ============================================================
 
-import { Plugin } from '@opencode/plugin';
+// Type-only import: erased at bundle time, so the deployed single-file plugin
+// has NO runtime dependency on @opencode/plugin (which may not be resolvable
+// from ~/.config/opencode/plugins/ on every machine).
+import type { Plugin as PluginNS } from '@opencode/plugin';
+
+/** Local copy of Plugin.define — it is an identity function in @opencode/plugin. */
+function definePlugin(plugin: { id: string; setup: (ctx: PluginNS.Context) => Promise<void | (() => void | Promise<void>)> | void | (() => void | Promise<void>) }) {
+  return plugin;
+}
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as fs from 'node:fs';
@@ -93,7 +101,7 @@ function getDefaultDataDir(): string {
   return path.join(os.homedir(), '.local', 'share', 'opencode');
 }
 
-export default Plugin.define({
+export default definePlugin({
   id: 'custom-sync',
 
   async setup(ctx): Promise<void | (() => void | Promise<void>)> {
@@ -102,7 +110,22 @@ export default Plugin.define({
     try {
       // OpenCode v2.3.x passes plugin config from "sync" field in JSON
       // OpenCode v2.4.x passes from "options" field
-      const pluginConfig = ctx.options?.sync ?? ctx.options;
+      // NOTE: object entries in opencode.json "plugins" are silently ignored by
+      // OpenCode 2.4.5 — local plugins must live in ~/.config/opencode/plugins/
+      // as .ts files, and such file plugins receive NO options. Fallback:
+      // read config from sync.json in the config directory (synced across machines).
+      let pluginConfig = ctx.options?.sync ?? ctx.options;
+      if (!pluginConfig || Object.keys(pluginConfig).length === 0) {
+        const syncJsonPath = path.join(getDefaultConfigDir(), 'sync.json');
+        try {
+          if (fs.existsSync(syncJsonPath)) {
+            pluginConfig = JSON.parse(fs.readFileSync(syncJsonPath, 'utf8'));
+            _log(`pluginConfig loaded from ${syncJsonPath}`);
+          }
+        } catch (err) {
+          _log(`sync.json load error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       _log(`pluginConfig keys: ${Object.keys(pluginConfig || {}).join(', ')}`);
 
       // P0-5: configDir from plugin config or default, NOT dataDir

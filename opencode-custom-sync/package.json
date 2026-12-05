@@ -7,14 +7,19 @@
   "exports": {
     ".": "./dist/index.js"
   },
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
     "build": "tsc",
+    "build:bundle": "esbuild src/index.ts --bundle --format=esm --platform=node --external:@opencode/plugin --outfile=dist-plugin/custom-sync.ts",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "esbuild": "^0.25.12",
     "typescript": "^5.0.0",
     "vitest": "^1.0.0"
   },

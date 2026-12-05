@@ -42,6 +42,17 @@ const ALWAYS_EXCLUDE = [
 ];
 
 /**
+ * Exclude patterns for the plugins-dir sync (independent of workspace excludes).
+ * Conflict copies are excluded so they never propagate into the repo, and
+ * the OpenCode plugin loader (which picks up *.ts) never sees them either.
+ */
+const PLUGIN_DIR_EXCLUDES = [
+  'node_modules/',
+  '.git/',
+  '*.sync-conflict-*',
+];
+
+/**
  * Build combined exclude patterns.
  */
 function buildExcludes(config: SyncConfig): string[] {
@@ -285,6 +296,66 @@ export function syncWorkspace(
   } catch (err) {
     result.success = false;
     result.errors.push((err as Error).message);
+  }
+
+  return result;
+}
+
+/**
+ * Sync the OpenCode plugins directory (configDir/plugins ↔ repoDir/configs/plugins).
+ * Lets "pocket" plugins travel across machines: OpenCode auto-loads *.ts files
+ * from ~/.config/opencode/plugins/, and this directory is synced like the workspace.
+ *  - repo→local uses conflict-safe merge (local edits are never blindly overwritten)
+ *  - local→repo skips identical files (no mtime churn, no commit spam)
+ * M7 applies here too: deletions are not propagated.
+ */
+export function syncPluginsDir(
+  configDir: string,
+  repoDir: string,
+  direction: 'local-to-repo' | 'repo-to-local',
+  onUnresolvable: OnUnresolvable = 'keep-local'
+): SyncResult {
+  const result: SyncResult = {
+    success: true,
+    filesProcessed: 0,
+    filesUpdated: 0,
+    filesSkipped: 0,
+    filesConflict: 0,
+    errors: [],
+    timestamp: Date.now(),
+  };
+
+  const localDir = path.join(configDir, 'plugins');
+  const repoPluginsDir = path.join(repoDir, 'configs', 'plugins');
+  const srcBase = direction === 'local-to-repo' ? localDir : repoPluginsDir;
+  const dstBase = direction === 'local-to-repo' ? repoPluginsDir : localDir;
+
+  try {
+    if (!fs.existsSync(srcBase)) return result; // nothing to sync in this direction
+
+    const files = listFiles(srcBase, srcBase, PLUGIN_DIR_EXCLUDES);
+    const acc = { copied: 0, skipped: 0, conflicts: 0, errors: 0 };
+
+    for (const relPath of files) {
+      const srcFile = path.join(srcBase, relPath);
+      const dstFile = path.join(dstBase, relPath);
+      const outcome = direction === 'local-to-repo'
+        ? pushCopyFile(srcFile, dstFile)
+        : mergeCopyFile(srcFile, dstFile, onUnresolvable);
+      tallyOutcome(outcome, acc);
+      if (outcome === 'failed') {
+        result.errors.push('plugins: failed to copy ' + relPath);
+      }
+    }
+
+    result.filesProcessed = acc.copied;
+    result.filesUpdated = acc.copied;
+    result.filesSkipped = acc.skipped;
+    result.filesConflict = acc.conflicts;
+    if (result.errors.length > 0) result.success = false;
+  } catch (err) {
+    result.success = false;
+    result.errors.push('plugins: ' + (err as Error).message);
   }
 
   return result;
