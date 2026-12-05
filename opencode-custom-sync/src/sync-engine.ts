@@ -75,7 +75,8 @@ function ensureRepo(repoDir: string, repoUrl: string, token: string): void {
   }
 
   // Fetch from origin (creates upstream tracking if remote has branches)
-  const fetchResult = gitAuth(repoDir, ['fetch', 'origin', '--all'], repoUrl, token);
+  // Note: 'git fetch origin --all' is invalid — fetch one remote by name
+  const fetchResult = gitAuth(repoDir, ['fetch', 'origin'], repoUrl, token);
   if (fetchResult.exitCode !== 0 && fetchResult.exitCode !== 1) {
     // Exit code 128 = remote not found or empty — acceptable for new repo
     const msg = classifyGitError(fetchResult.stderr, fetchResult.exitCode);

@@ -33,12 +33,12 @@ export function ensureStateDir(repoDir: string): void {
     fs.mkdirSync(stateDir, { recursive: true });
     // P0-3: Add state patterns to .git/info/exclude (doesn't touch user's .gitignore)
     const excludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    // P0-6: *.enc must NOT be excluded — encrypted secrets are committed to the repo
     const patterns = '\n# BEGIN opencode-sync\n' +
       '.sync-state.json\n' +
       '.sync-state.lock\n' +
       '.sync-state.lock.*\n' +
       '.sync-conflict-*\n' +
-      '*.enc\n' +
       '.tools-registered-*\n' +
       '# END opencode-sync\n';
     try {
