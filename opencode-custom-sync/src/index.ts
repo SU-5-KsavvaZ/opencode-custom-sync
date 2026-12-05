@@ -4,6 +4,8 @@
 // v2 fixes:
 //   🟠1.1  — tool marker scoped per project (repoDir hash)
 //   🟠1.7  — watcher starts BEFORE initial sync (no lost events)
+//   P0-5   — configDir from plugin config (not dataDir)
+//   P1-1   — WeakSet for tool registration (in-memory, not file-based)
 // ============================================================
 
 import { Plugin } from '@opencode/plugin';
@@ -14,9 +16,8 @@ import * as fs from 'node:fs';
 import { loadConfig, getWatchPaths, getScanIntervalMs } from './config.js';
 import { syncEngine } from './sync-engine.js';
 import { startWatcher } from './watcher.js';
-import { getSyncStatus, resetSyncState } from './state.js';
+import { getSyncStatus, resetSyncState, ensureStateDir } from './state.js';
 import type { SyncConfig, SyncResult } from './types.js';
-import * as crypto from 'node:crypto';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
 async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResult | undefined> {
@@ -31,7 +32,7 @@ async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResul
   }
   ps.syncRunning = true;
   try {
-    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.workspaceRoot, skipPull);
+    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.configDir, ps.workspaceRoot, skipPull);
     return result;
   } catch (err) {
     _log(`sync error: ${err instanceof Error ? err.message : String(err)}`);
@@ -52,6 +53,7 @@ function _log(msg: string) {
 interface ProjectState {
   config: SyncConfig;
   dataDir: string;
+  configDir: string;  // P0-5: config directory (separate from dataDir)
   repoDir: string;
   workspaceRoot?: string;
   watcherStop?: () => void;
@@ -61,13 +63,27 @@ interface ProjectState {
 
 const projectStates = new Map<string, ProjectState>();
 
+// P1-1: WeakSet for tool registration guard (in-memory, not file-based)
+// Each ctx.tool.transform callback gets its own guard
+const registeredTools = new WeakSet<object>();
+
+function getDefaultConfigDir(): string {
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg) return path.join(xdg, 'opencode');
+  if (process.platform === 'win32') {
+    return path.join(os.homedir(), '.config', 'opencode');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'opencode');
+  }
+  return path.join(os.homedir(), '.config', 'opencode');
+}
+
 function getDefaultDataDir(): string {
   const xdg = process.env.XDG_DATA_HOME;
   if (xdg) return path.join(xdg, 'opencode');
   if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA;
-    if (localAppData) return path.join(localAppData, 'opencode');
-    return path.join(os.homedir(), 'AppData', 'Local', 'opencode');
+    return path.join(os.homedir(), '.local', 'share', 'opencode');
   }
   if (process.platform === 'darwin') {
     return path.join(os.homedir(), 'Library', 'Application Support', 'opencode');
@@ -82,40 +98,44 @@ export default Plugin.define({
     _log('SETUP START');
 
     try {
-      const configDir = ctx.options.openCodeDir || path.join(os.homedir(), '.config', 'opencode');
-      const dataDir = ctx.options.localDataDir || getDefaultDataDir();
-      const repoDir = ctx.options.repoDir || path.join(dataDir, '.opencode-sync');
-      const workspaceRoot = ctx.options.workspaceRoot as string | undefined;
+      // OpenCode v2.3.x passes plugin config from "sync" field in JSON
+      // OpenCode v2.4.x passes from "options" field
+      const pluginConfig = ctx.options?.sync ?? ctx.options;
+      _log(`pluginConfig keys: ${Object.keys(pluginConfig || {}).join(', ')}`);
+
+      // P0-5: configDir from plugin config or default, NOT dataDir
+      const configDir = pluginConfig?.openCodeDir || getDefaultConfigDir();
+      const dataDir = pluginConfig?.localDataDir || getDefaultDataDir();
+      const repoDir = pluginConfig?.repoDir || path.join(dataDir, '.opencode-sync');
+      const workspaceRoot = pluginConfig?.workspaceRoot as string | undefined;
       const stateKey = workspaceRoot || dataDir;
 
       _log(`dirs: configDir=${configDir} dataDir=${dataDir} repoDir=${repoDir}`);
 
       let config: SyncConfig;
       try {
-        config = loadConfig(configDir, ctx.options as Record<string, unknown>);
+        config = loadConfig(configDir, pluginConfig as Record<string, unknown>);
         _log(`config loaded: repo=${config.repo.url}`);
       } catch (err) {
         _log(`config load error: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
 
-      projectStates.set(stateKey, { config, dataDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0 });
+      projectStates.set(stateKey, { config, dataDir, configDir, repoDir, workspaceRoot, syncRunning: false, cooldownUntil: 0 });
 
-      // Register tools via transform callback
-      // Guard: persistent marker scoped per project (repoDir hash) to avoid catalog refresh loops
-      const repoHash = crypto.createHash('md5').update(repoDir).digest('hex').slice(0, 8);
-      const toolMarkerPath = path.join(dataDir, '.opencode-sync', `.tools-registered-v1-${repoHash}`);
-
+      // P1-1: Register tools via transform callback with WeakSet guard
+      // No file marker — registration state lives in memory
       _log('calling ctx.tool.transform...');
       await ctx.tool.transform((editor) => {
         _log('transform callback entered');
 
-        // Guard against catalog refresh loops: check marker inside callback
-        const toolsAlreadyRegistered = fs.existsSync(toolMarkerPath);
-        if (toolsAlreadyRegistered) {
+        // P1-1: WeakSet guard — prevents catalog refresh loops
+        // The editor object is unique per callback invocation
+        if (registeredTools.has(editor)) {
           _log('tools already registered, skipping catalog refresh');
           return;
         }
+        registeredTools.add(editor);
 
         editor.namespace({
           name: 'sync',
@@ -152,7 +172,7 @@ export default Plugin.define({
               try {
                 const ps = projectStates.get(stateKey);
                 if (!ps) return { content: 'Plugin not initialized for this directory.' };
-                const status = await getSyncStatus(repoDir);
+                const status = await getSyncStatus(repoDir, configDir);
                 if (!status.hasUncommitted && status.gitAvailable) {
                   return { content: 'No uncommitted changes to push.' };
                 }
@@ -176,7 +196,7 @@ export default Plugin.define({
             description: 'Show sync status: last sync time, pending changes, uncommitted/unpushed flags',
             execute: async () => {
               try {
-                const status = await getSyncStatus(repoDir);
+                const status = await getSyncStatus(repoDir, configDir);
                 const lastSync = status.lastSync
                   ? new Date(status.lastSync).toISOString()
                   : 'Never';
@@ -201,6 +221,7 @@ export default Plugin.define({
             description: 'Reset sync state by clearing .sync-state.json in the sync repository',
             execute: async () => {
               try {
+                ensureStateDir(repoDir);
                 resetSyncState(repoDir);
                 return { content: 'Sync state reset successfully. Run sync_pull to initialize.' };
               } catch (err) {
@@ -224,9 +245,6 @@ export default Plugin.define({
           });
           added++;
         }
-
-        // Create persistent marker to prevent catalog refresh loops
-        try { fs.mkdirSync(path.dirname(toolMarkerPath), { recursive: true }); fs.writeFileSync(toolMarkerPath, 'registered'); } catch {}
 
         _log(`transform callback complete: ${added} tools added`);
       });

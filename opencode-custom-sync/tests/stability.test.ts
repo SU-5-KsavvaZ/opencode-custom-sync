@@ -18,9 +18,10 @@ function mktemp(prefix: string): string {
 }
 
 function gitInit(cwd: string): void {
-  spawnSync('git', ['init'], { cwd, shell: true, windowsHide: true });
-  spawnSync('git', ['config', 'user.email', 'test@test.com'], { cwd, shell: true, windowsHide: true });
-  spawnSync('git', ['config', 'user.name', 'Test'], { cwd, shell: true, windowsHide: true });
+  const { spawnSync } = require('node:child_process');
+  spawnSync('git', ['init'], { cwd, windowsHide: true });
+  spawnSync('git', ['config', 'user.email', 'test@test.com'], { cwd, windowsHide: true });
+  spawnSync('git', ['config', 'user.name', 'Test'], { cwd, windowsHide: true });
 }
 
 const TEST_KEY = 'stability-test-key-123456789012';
@@ -56,7 +57,7 @@ describe('Stability — crypto round-trip under load', () => {
       const msg = JSON.stringify({ id: i, payload: 'x'.repeat(1000) });
       const enc = encrypt(msg, TEST_KEY);
       const dec = decrypt(enc, TEST_KEY);
-      expect(dec).toBe(msg);
+      expect(dec.toString('utf8')).toBe(msg);
     }
   });
 
@@ -107,7 +108,7 @@ describe('Stability — state management under concurrency simulation', () => {
   });
 
   it('save and load state atomically', () => {
-    const state = loadSyncState(repoDir);
+    const state = loadSyncState(repoDir, os.homedir());
     expect(state.version).toBe(2);
     expect(typeof state.machineId).toBe('string');
     expect(state.machineId.length).toBe(36); // UUID v4
@@ -116,53 +117,55 @@ describe('Stability — state management under concurrency simulation', () => {
     state.pendingChanges.push('test/file.txt');
     saveSyncState(repoDir, state);
 
-    const loaded = loadSyncState(repoDir);
+    const loaded = loadSyncState(repoDir, os.homedir());
     expect(loaded.hashes['test/file.txt']).toBe('abc123');
     expect(loaded.pendingChanges).toEqual(['test/file.txt']);
   });
 
   it('reset clears state file', () => {
-    const state = loadSyncState(repoDir);
+    const state = loadSyncState(repoDir, os.homedir());
     state.hashes['a'] = '1';
     saveSyncState(repoDir, state);
-    expect(fs.existsSync(path.join(repoDir, '.sync-state.json'))).toBe(true);
+    expect(fs.existsSync(path.join(repoDir, '.git', 'opencode-sync', '.sync-state.json'))).toBe(true);
 
     resetSyncState(repoDir);
-    const fresh = loadSyncState(repoDir);
+    const fresh = loadSyncState(repoDir, os.homedir());
     expect(Object.keys(fresh.hashes).length).toBe(0);
     expect(fresh.pendingChanges.length).toBe(0);
   });
 
   it('getSyncStatus returns gitAvailable=false for non-git dir', () => {
-    const status = getSyncStatus(repoDir);
+    const status = getSyncStatus(repoDir, os.homedir());
     expect(status.gitAvailable).toBe(false);
   });
 
   it('consecutive saves don\'t corrupt state', () => {
     for (let i = 0; i < 50; i++) {
-      const state = loadSyncState(repoDir);
+      const state = loadSyncState(repoDir, os.homedir());
       state.hashes[`file-${i}`] = `hash-${i}`;
       saveSyncState(repoDir, state);
     }
     // Final load should be valid JSON
-    const final = loadSyncState(repoDir);
+    const final = loadSyncState(repoDir, os.homedir());
     expect(typeof final.lastSync).toBe('number');
     expect(typeof final.machineId).toBe('string');
   });
 
   it('state survives corrupt file recovery', () => {
-    const statePath = path.join(repoDir, '.sync-state.json');
+    const statePath = path.join(repoDir, '.git', 'opencode-sync', '.sync-state.json');
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(statePath, 'not valid json{{{');
 
     // Should not throw, returns fresh state
-    const state = loadSyncState(repoDir);
+    const state = loadSyncState(repoDir, os.homedir());
     expect(state.version).toBe(2);
   });
 
   it('lock file is cleaned up after save', () => {
-    const state = loadSyncState(repoDir);
+    const state = loadSyncState(repoDir, os.homedir());
     saveSyncState(repoDir, state);
-    const lockPath = path.join(repoDir, '.sync-state.lock');
+    // Lock file is in .git/opencode-sync/ now
+    const lockPath = path.join(repoDir, '.git', 'opencode-sync', '.sync-state.lock');
     expect(fs.existsSync(lockPath)).toBe(false); // released in finally
   });
 });
@@ -183,8 +186,8 @@ describe('Stability — session sync with real files', () => {
     // Initialize repo as git repo
     gitInit(repoDir);
     fs.writeFileSync(path.join(repoDir, '.gitignore'), '.sync-state.json\n.sync-state.lock\n');
-    spawnSync('git', ['add', '.gitignore'], { cwd: repoDir, shell: true, windowsHide: true });
-    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir, shell: true, windowsHide: true });
+    spawnSync('git', ['add', '.gitignore'], { cwd: repoDir, windowsHide: true });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir, windowsHide: true });
 
     config = makeConfig();
 
@@ -235,7 +238,7 @@ describe('Stability — session sync with real files', () => {
     expect(fs.existsSync(path.join(repoDir, 'sessions', 'session', 'valid.json'))).toBe(true);
   });
 
-  it('backup is created when overwriting existing file (updated_at strategy)', () => {
+  it('no backup created when overwriting existing file (P0-8)', () => {
     // Create local file in session dir
     fs.writeFileSync(path.join(localDir, 'session', 'shared.json'), JSON.stringify({ local: true }));
     // Create different version in repo
@@ -244,12 +247,11 @@ describe('Stability — session sync with real files', () => {
 
     const result = syncSessions(repoDir, localDir, config, 'repo-to-local');
     // With keep-local strategy (default), local file should NOT be overwritten
-    // so no backup needed. Let's test updated_at by using merge strategy.
-    const updatedConfig = makeConfig({ conflict: { strategy: 'merge', onUnresolvable: 'keep-local' } });
-    const result2 = syncSessions(repoDir, localDir, updatedConfig, 'repo-to-local');
-    // Local file exists and is valid JSON, so it should be preserved
     const localContent = JSON.parse(fs.readFileSync(path.join(localDir, 'session', 'shared.json'), 'utf8'));
     expect(localContent.local).toBe(true);
+    // P0-8: No .bak files created
+    const bakFiles = fs.readdirSync(path.join(localDir, 'session')).filter(f => f.includes('.bak'));
+    expect(bakFiles.length).toBe(0);
   });
 
   it('handles empty session directories (counts dirs, not files)', () => {
@@ -289,8 +291,8 @@ describe('Stability — workspace sync exclusion patterns', () => {
     // Initialize a bare git repo so syncWorkspace can commit
     gitInit(repoDir);
     fs.writeFileSync(path.join(repoDir, '.gitignore'), '.sync-state.json\n');
-    spawnSync('git', ['add', '.gitignore'], { cwd: repoDir, shell: true, windowsHide: true });
-    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir, shell: true, windowsHide: true });
+    spawnSync('git', ['add', '.gitignore'], { cwd: repoDir, windowsHide: true });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir, windowsHide: true });
 
     config = makeConfig({
       tracks: {

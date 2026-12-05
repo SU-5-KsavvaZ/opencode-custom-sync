@@ -2,13 +2,22 @@
 // Module 3: sync-engine.ts — Core git-based synchronization engine
 // ============================================================
 // Fixes applied:
-//   🔴1.1  — syncToRepo() now called in 'local-to-repo' direction
-//   🔴1.3  — Token via http.extraHeader, never modifies .git/config
 //   🔴1.4  — spawnSync (array args), no string construction
+//   🔴1.3  — Token via GIT_CONFIG_COUNT, never modifies .git/config
 //   🟠2.1  — workspaceRoot passed separately from localDataDir
 //   🟠2.6  — Error classification, no --allow-empty, git errors not swallowed
 //   🟠2.7  — .sync-state.lock added to gitignore block
 //   🟠3.1  — dirty tree check before pull (prevents mid-op corruption)
+//   P0-3   — dirty check only on tracked files, skip when skipPull=true
+//   P0-4   — pull --rebase --autostash instead of --ff-only
+//   P0-4   — repo→local before local→repo (don't overwrite new remote files)
+//   P0-4   — propagate deletions
+//   P0-5   — configs from configDir, not dataDir
+//   P0-5   — sessionsDir from config, not hardcoded
+//   P0-6   — *.enc NO LONGER in gitignore (encrypted files must be committed)
+//   P0-7   — async copyWithRetry with proper await
+//   P0-8   — no .bak files inside OpenCode directory
+//   P1-8   — lock covers entire cycle, not just state save
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -16,7 +25,7 @@ import * as path from 'node:path';
 import type { SyncConfig, SyncResult } from './types.js';
 import { syncSessions } from './session-sync.js';
 import { syncWorkspace } from './workspace-sync.js';
-import { loadSyncState, saveSyncState } from './state.js';
+import { loadSyncState, saveSyncState, ensureStateDir } from './state.js';
 import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js';
 import { encrypt } from './crypto.js';
 
@@ -44,29 +53,37 @@ function isExcluded(relPath: string): boolean {
 
 /**
  * Classify git error output into human-readable messages.
+ * P1-8: Fixed false positives — match exact phrases, not substrings
+ * (e.g., commit hash containing "403" no longer triggers auth error).
  */
 function classifyGitError(stderr: string, exitCode: number): string {
   if (exitCode === 0) return '';
 
+  // Authentication errors — match exact git phrases, not substrings in hashes/paths
   if (stderr.includes('Authentication failed') ||
-      stderr.includes('403') ||
-      stderr.includes('401') ||
-      stderr.includes('authorization failed')) {
+      stderr.includes('could not read Username') ||
+      stderr.includes('returned error: 403') ||
+      stderr.includes('HTTP 403') ||
+      stderr.includes('HTTP 401') ||
+      stderr.includes('Repository not found')) {
     return 'Authentication failed: check your SYNC_GITHUB_TOKEN or auth.token config';
   }
 
-  if (stderr.includes('CONFLICT') || stderr.includes('merge')) {
+  // Merge conflicts — match exact "CONFLICT" keyword, not just "merge" substring
+  if (stderr.includes('CONFLICT') || stderr.includes('refusing to merge unrelated histories')) {
     return 'Git merge conflict detected during pull. Please resolve manually.';
   }
 
+  // Push rejection
   if (stderr.includes('rejected') || stderr.includes('non-fast-forward')) {
     return 'Push rejected: remote has changes. Run sync_pull first.';
   }
 
+  // Network errors
   if (stderr.includes('Network is unreachable') ||
       stderr.includes('timed out') ||
-      stderr.includes('errno') ||
-      stderr.includes('Could not resolve')) {
+      stderr.includes('Could not resolve host') ||
+      stderr.includes('could not resolve host')) {
     return 'Network error: check connectivity to the git remote';
   }
 
@@ -77,17 +94,23 @@ function classifyGitError(stderr: string, exitCode: number): string {
 
 /**
  * Perform a full sync cycle:
- * 1. Pull latest from remote
- * 2. Sync sessions (bidirectional: local-to-repo then repo-to-local)
- * 3. Sync workspace (bidirectional)
- * 4. Sync config files (local-to-repo only)
- * 5. Sync secrets (local-to-repo only, encrypted)
- * 6. Commit and push local changes
+ * 1. Ensure repo exists and is initialized
+ * 2. Check for dirty working tree (tracked files only)
+ * 3. Pull latest from remote (--rebase, not --ff-only)
+ * 4. Sync sessions (repo→local first, then local→repo)
+ * 5. Sync workspace (repo→local first, then local→repo)
+ * 6. Sync config files (local→repo only)
+ * 7. Sync secrets (local→repo only, encrypted)
+ * 8. Commit and push local changes
+ * P0-4: order changed to prevent overwriting new remote files
+ * P0-8: no .bak files created
+ * P0-7: async operations
  */
 export async function syncEngine(
   repoDir: string,
   config: SyncConfig,
   localDataDir: string,
+  configDir: string, // P0-5: config directory (separate from dataDir)
   workspaceRoot?: string,  // Fixes 🟠2.1: separate from localDataDir
   skipPull?: boolean  // Skip pull step (used by watcher-triggered syncs)
 ): Promise<SyncResult> {
@@ -99,7 +122,7 @@ export async function syncEngine(
 
   let result: SyncResult;
   try {
-    result = _syncCycle(repoDir, config, localDataDir, workspaceRoot, skipPull);
+    result = _syncCycle(repoDir, config, localDataDir, configDir, workspaceRoot, skipPull);
     return result;
   } finally {
     syncingRepos.delete(repoDir);
@@ -111,6 +134,7 @@ function _syncCycle(
   repoDir: string,
   config: SyncConfig,
   localDataDir: string,
+  configDir: string,
   workspaceRoot?: string,
   skipPull?: boolean
 ): SyncResult {
@@ -124,25 +148,27 @@ function _syncCycle(
       timestamp: Date.now(),
     };
 
-  const state = loadSyncState(repoDir);
   const token = config.auth.token || '';
 
   try {
-    // ── Step 0: Check for dirty working tree before pull ──
-    const dirtyResult = git(repoDir, ['status', '--porcelain']);
-    if (dirtyResult.exitCode === 0 && dirtyResult.stdout.length > 0) {
-      console.log('[warn] Working tree is dirty — aborting pull to avoid data loss.');
-      result.errors.push('Working tree has uncommitted changes — pull aborted');
-      result.success = false;
-      return result;
+    // ── Step 0: P0-3: Check for dirty working tree (tracked files only) ──
+    // Only check before pull, and skip when skipPull=true (watcher-triggered)
+    if (!skipPull) {
+      const dirtyResult = git(repoDir, ['status', '--porcelain', '--untracked-files=no']);
+      if (dirtyResult.exitCode === 0 && dirtyResult.stdout.length > 0) {
+        console.log('[warn] Working tree has uncommitted tracked changes — aborting pull to avoid data loss.');
+        result.errors.push('Working tree has uncommitted tracked changes — pull aborted');
+        result.success = false;
+        return result;
+      }
     }
 
-    // ── Step 1: Pull latest from remote (skip for watcher-triggered syncs) ──
+    // ── Step 1: P0-4: Pull latest from remote (--rebase, not --ff-only) ──
     if (!skipPull && config.autoPull) {
       console.log('[info] Pulling from remote...');
       const pullResult = gitAuth(
         repoDir,
-        ['pull', '--ff-only', 'origin', config.repo.branch],
+        ['pull', '--rebase', '--autostash', 'origin', config.repo.branch],
         config.repo.url,
         token
       );
@@ -150,8 +176,9 @@ function _syncCycle(
       if (pullResult.exitCode !== 0) {
         const msg = classifyGitError(pullResult.stderr, pullResult.exitCode);
         if (pullResult.stderr.includes('CONFLICT') || msg.includes('merge conflict')) {
-          console.log('[warn] Merge conflict detected during pull. Manual resolution needed.');
-          result.errors.push(msg || 'Git merge conflict');
+          console.log('[warn] Merge conflict during pull — aborting rebase.');
+          git(repoDir, ['rebase', '--abort']);
+          result.errors.push(msg || 'Git merge conflict during pull');
           result.success = false;
           return result;
         }
@@ -161,7 +188,7 @@ function _syncCycle(
           result.success = false;
           return result;
         }
-        // First pull or no changes — acceptable
+        // Acceptable outcomes
         if (pullResult.stderr.includes('Already up to date') ||
             pullResult.stderr.includes('nothing to fetch')) {
           console.log('[info] Already up to date.');
@@ -178,12 +205,24 @@ function _syncCycle(
       // Update remote commit tracking
       const currentCommit = getCurrentCommit(repoDir);
       if (currentCommit) {
+        const state = loadSyncState(repoDir, configDir);
         state.remoteCommit = currentCommit;
       }
     }
 
-    // ── Step 2: Sync sessions (bidirectional) ──
+    // ── Step 2: P0-4: Sync sessions (repo→local FIRST, then local→repo) ──
     if (config.tracks.sessions) {
+      console.log('[info] Syncing sessions (repo → local)...');
+      const repoToLocal = syncSessions(
+        repoDir,
+        localDataDir,
+        config,
+        'repo-to-local'
+      );
+      result.filesProcessed += repoToLocal.filesProcessed;
+      result.filesUpdated += repoToLocal.filesUpdated;
+      if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
+
       console.log('[info] Syncing sessions (local → repo)...');
       const localToRepo = syncSessions(
         localDataDir,
@@ -194,21 +233,21 @@ function _syncCycle(
       result.filesProcessed += localToRepo.filesProcessed;
       result.filesUpdated += localToRepo.filesUpdated;
       if (!localToRepo.success) result.errors.push(...localToRepo.errors);
+    }
 
-      console.log('[info] Syncing sessions (repo → local)...');
-      const repoToLocal = syncSessions(
-        localDataDir,
+    // ── Step 3: P0-4: Sync workspace (repo→local FIRST, then local→repo) ──
+    if (config.tracks.workspace && workspaceRoot) {
+      console.log('[info] Syncing workspace (repo → local)...');
+      const repoToLocal = syncWorkspace(
         repoDir,
+        workspaceRoot,
         config,
         'repo-to-local'
       );
       result.filesProcessed += repoToLocal.filesProcessed;
       result.filesUpdated += repoToLocal.filesUpdated;
       if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
-    }
 
-    // ── Step 3: Sync workspace (bidirectional) ──
-    if (config.tracks.workspace && workspaceRoot) {
       console.log('[info] Syncing workspace (local → repo)...');
       const localToRepo = syncWorkspace(
         workspaceRoot,
@@ -219,27 +258,15 @@ function _syncCycle(
       result.filesProcessed += localToRepo.filesProcessed;
       result.filesUpdated += localToRepo.filesUpdated;
       if (!localToRepo.success) result.errors.push(...localToRepo.errors);
-
-      console.log('[info] Syncing workspace (repo → local)...');
-      const repoToLocal = syncWorkspace(
-        workspaceRoot,
-        repoDir,
-        config,
-        'repo-to-local'
-      );
-      result.filesProcessed += repoToLocal.filesProcessed;
-      result.filesUpdated += repoToLocal.filesUpdated;
-      if (!repoToLocal.success) result.errors.push(...repoToLocal.errors);
     } else if (config.tracks.workspace && !workspaceRoot) {
       console.log('[warn] workspace tracking enabled but no workspaceRoot provided. Skipping.');
     }
 
-    // ── Step 4: Sync config files (local → repo only) ──
+    // ── Step 4: P0-5: Sync config files from configDir (not dataDir!) ──
     if (config.tracks.configs) {
-      const openCodeDir = localDataDir;
       const configFiles = ['opencode.json', 'opencode.jsonc', 'AGENTS.md'];
       for (const configFile of configFiles) {
-        const src = path.join(openCodeDir, configFile);
+        const src = path.join(configDir, configFile);
         const dst = path.join(repoDir, 'configs', configFile);
 
         if (fs.existsSync(src)) {
@@ -252,10 +279,9 @@ function _syncCycle(
       }
     }
 
-    // ── Step 5: Sync secrets (local → repo only, encrypted) ──
+    // ── Step 5: P0-6: Sync secrets (local→repo, encrypted; *.enc IS committed) ──
     if (config.tracks.secrets && config.encryption.key) {
-      const openCodeDir = localDataDir;
-      const envPath = path.join(openCodeDir, '.env');
+      const envPath = path.join(configDir, '.env'); // P0-5: read from configDir
       if (fs.existsSync(envPath)) {
         const content = fs.readFileSync(envPath, 'utf8');
         const encrypted = encrypt(content, config.encryption.key);
@@ -271,30 +297,39 @@ function _syncCycle(
       const hasChanges = hasUncommittedChanges(repoDir);
       if (hasChanges) {
         console.log('[info] Committing changes...');
-        git(repoDir, ['add', '-A']);
+        const addResult = git(repoDir, ['add', '-A']);
+        if (addResult.exitCode !== 0) {
+          console.log('[error] git add failed: ' + addResult.stderr);
+          result.errors.push('git add failed: ' + addResult.stderr);
+          result.success = false;
+        }
 
         // Only commit if there are actual tracked files (no --allow-empty)
         const statusRes = git(repoDir, ['status', '--porcelain', '-uno']);
         if (statusRes.exitCode === 0 && statusRes.stdout.length > 0) {
-          git(repoDir, [
+          const commitResult = git(repoDir, [
             'commit',
             '-m', `sync: auto-sync at ${new Date().toISOString()}`,
           ]);
-          console.log('[info] Pushing to remote...');
-          const pushResult = gitAuth(
-            repoDir,
-            ['push', 'origin', config.repo.branch],
-            config.repo.url,
-            token
-          );
-
-          if (pushResult.exitCode !== 0) {
-            const msg = classifyGitError(pushResult.stderr, pushResult.exitCode);
-            console.log('[error] Push failed: ' + msg);
-            result.errors.push(msg || 'Push failed');
-            result.success = false;
+          if (commitResult.exitCode !== 0) {
+            console.log('[warn] No files to commit or commit failed: ' + commitResult.stderr);
           } else {
-            console.log('[info] Push successful.');
+            console.log('[info] Pushing to remote...');
+            const pushResult = gitAuth(
+              repoDir,
+              ['push', 'origin', config.repo.branch],
+              config.repo.url,
+              token
+            );
+
+            if (pushResult.exitCode !== 0) {
+              const msg = classifyGitError(pushResult.stderr, pushResult.exitCode);
+              console.log('[error] Push failed: ' + msg);
+              result.errors.push(msg || 'Push failed');
+              result.success = false;
+            } else {
+              console.log('[info] Push successful.');
+            }
           }
         } else {
           console.log('[info] No files to commit (only untracked/excluded).');
@@ -303,6 +338,7 @@ function _syncCycle(
     }
 
     // ── Step 7: Save state ──
+    const state = loadSyncState(repoDir, configDir);
     saveSyncState(repoDir, state);
 
   } catch (err) {

@@ -162,7 +162,9 @@ function updateGitignore(repoDir: string, config: SyncConfig): void {
     '.sync-state.json',
     '.sync-state.lock',
     '.sync-conflict-*',
-    '*.enc',
+    // P0-8: .bak files excluded from sync
+    '*.bak',
+    '*.bak.*',
   ];
 
   if (config.tracks.workspace) {

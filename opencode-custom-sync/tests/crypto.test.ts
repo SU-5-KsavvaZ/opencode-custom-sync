@@ -8,7 +8,7 @@ describe('crypto.ts — encrypt/decrypt', () => {
     const plaintext = 'Hello, this is a secret message!';
     const encrypted = encrypt(plaintext, TEST_KEY);
     const decrypted = decrypt(encrypted, TEST_KEY);
-    expect(decrypted).toBe(plaintext);
+    expect(decrypted.toString('utf8')).toBe(plaintext);
   });
 
   it('produces different ciphertext for same plaintext', () => {
@@ -33,12 +33,28 @@ describe('crypto.ts — encrypt/decrypt', () => {
   });
 
   it('handles empty string', () => {
-    expect(decrypt(encrypt('', TEST_KEY), TEST_KEY)).toBe('');
+    expect(decrypt(encrypt('', TEST_KEY), TEST_KEY).toString('utf8')).toBe('');
   });
 
   it('handles unicode characters', () => {
     const unicodeText = 'Привет мир! 你好世界! 🌍';
-    expect(decrypt(encrypt(unicodeText, TEST_KEY), TEST_KEY)).toBe(unicodeText);
+    expect(decrypt(encrypt(unicodeText, TEST_KEY), TEST_KEY).toString('utf8')).toBe(unicodeText);
+  });
+
+  it('handles binary data with 0x0a and 0x0d bytes (P1-7)', () => {
+    const binaryData = Buffer.from([0x0a, 0x0d, 0x00, 0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f]);
+    const encrypted = encrypt(binaryData, TEST_KEY);
+    const decrypted = decrypt(encrypted, TEST_KEY);
+    expect(decrypted).toStrictEqual(binaryData);
+  });
+
+  it('uses AAD to detect substitution (P1-7)', () => {
+    const plaintext = 'Secret';
+    const encrypted = encrypt(plaintext, TEST_KEY, 'path/to/file.txt');
+    // Decrypt with wrong AAD should fail
+    const payload = JSON.parse(encrypted);
+    payload.aad = Buffer.from('path/to/wrong.txt').toString('base64');
+    expect(() => decrypt(payload, TEST_KEY)).toThrow();
   });
 });
 

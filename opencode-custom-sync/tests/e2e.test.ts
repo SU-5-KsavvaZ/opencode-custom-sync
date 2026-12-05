@@ -27,10 +27,9 @@ const testConfig: SyncConfig = {
       include: ['./'],
       exclude: ['node_modules/', '*.exe'],
     },
-    extraPaths: [],
   },
   conflict: { strategy: 'merge', onUnresolvable: 'keep-local' },
-  polling: { enabled: true, interval: '30s' },
+  polling: { enabled: true, scanInterval: '30s' },
   autoPull: true,
   autoPush: true,
 };
@@ -137,7 +136,10 @@ describe('e2e — syncWorkspace', () => {
     // .exe should be excluded
     expect(fs.existsSync(path.join(repoDir, 'workspace', 'src', 'app.exe'))).toBe(false);
 
-    // .gitignore should be created
+    // .gitignore should be created (without *.enc)
     expect(fs.existsSync(path.join(repoDir, '.gitignore'))).toBe(true);
+    const gitignore = fs.readFileSync(path.join(repoDir, '.gitignore'), 'utf8');
+    expect(gitignore).not.toContain('*.enc');
+    expect(gitignore).toContain('.sync-state.json');
   });
 });

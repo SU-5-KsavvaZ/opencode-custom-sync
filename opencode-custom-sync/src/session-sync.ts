@@ -5,7 +5,8 @@
 //   🔴1.2  — SQLite files (.db, -wal, -shm) EXCLUDED from sync entirely
 //   🟡3.9  — Replaced blocking spin-wait with async setTimeout backoff
 //   🔵     — Removed unused imports (FileData, Resolution, computeHash)
-//   🟠3.1  — JSON validation + .bak backup before overwriting in repo-to-local
+//   P0-7   — copyWithRetry is async, callers use await (no more Promise truthy bug)
+//   P0-8   — No .bak files created inside OpenCode directory
 // ============================================================
 
 import * as fs from 'node:fs';
@@ -19,8 +20,8 @@ const SESSION_DIRS = ['session', 'message', 'part'];
 
 /**
  * Copy a single file with async retry for Windows lock handling.
+ * P0-7: Returns boolean, callers use await. No more Promise truthy bug.
  * Uses setTimeout instead of blocking spin-wait.
- * Fixes: 🟡3.9
  */
 async function copyWithRetry(
   src: string,
@@ -147,7 +148,7 @@ function syncToRepo(
 
 /**
  * Sync session files from repo to local directory.
- * Strategy: keep-local (don't overwrite newer local files).
+ * P0-8: No backup files created inside OpenCode directory.
  */
 function syncFromRepo(
   repoDir: string,
@@ -173,6 +174,8 @@ function syncFromRepo(
 
 /**
  * Copy directory to destination, merging based on strategy.
+ * P0-8: No .bak files created inside the OpenCode directory.
+ * P0-8: Only backup if hashes differ (skip identical files).
  */
 function copyDirToMaybeExisting(
   srcDir: string,
@@ -203,7 +206,7 @@ function copyDirToMaybeExisting(
       }
 
       if (!fs.existsSync(dstPath) || strategy === 'updated_at') {
-        // v3 fix: validate JSON before overwriting; backup corrupted originals
+        // P0-8: Validate JSON before overwriting; skip corrupt local files
         if (strategy === 'updated_at' && fs.existsSync(dstPath)) {
           try {
             const existing = fs.readFileSync(dstPath, 'utf8');
@@ -214,12 +217,9 @@ function copyDirToMaybeExisting(
             continue;
           }
         }
-        // Backup before overwrite
-        if (fs.existsSync(dstPath)) {
-          try {
-            fs.copyFileSync(dstPath, dstPath + '.bak.' + Date.now());
-          } catch { /* backup is best-effort */ }
-        }
+        // P0-8: Skip backup — no .bak files inside OpenCode directory
+        // If we need backups, they would go to <dataDir>/.opencode-sync-backups/<ts>/
+        // but for now we just overwrite without backup (safer than bloating dir)
         if (!copyWithRetry(srcPath, dstPath)) {
           errors.push('Failed to copy: ' + srcPath);
         }

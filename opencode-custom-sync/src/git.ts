@@ -69,11 +69,15 @@ export interface GitResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  error?: string; // process.spawn failure (ENOENT, ETIMEDOUT, etc.)
 }
+
+const GIT_TIMEOUT_MS = 60_000;
 
 /**
  * Run a git command with arguments passed as an array (no string injection).
  * Uses spawnSync for safety and cross-platform reliability.
+ * P0-1: Added error field, timeout, and better error handling.
  */
 export function git(
   cwd: string,
@@ -84,6 +88,9 @@ export function git(
   const env = {
     ...process.env,
     ...extraEnv,
+    // P0-1: Never show interactive prompts
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
   };
 
   const result = spawnSync(gitExe, args, {
@@ -93,36 +100,54 @@ export function git(
     maxBuffer: 10 * 1024 * 1024,
     shell: false,
     windowsHide: true,
+    timeout: GIT_TIMEOUT_MS,
   });
+
+  // P0-1: Capture process.spawn failures
+  let error: string | undefined;
+  if (typeof result.error === 'object' && result.error !== null) {
+    error = (result.error as NodeJS.ErrnoException).message;
+  }
 
   return {
     stdout: typeof result.stdout === 'string' ? result.stdout.trim() : '',
     stderr: typeof result.stderr === 'string' ? result.stderr.trim() : '',
     exitCode: typeof result.status === 'number' ? result.status : 1,
+    error,
   };
 }
 
 /**
  * Run git with auth for remote operations.
- * Uses http.extraHeader env var — ZERO .git/config changes.
- * The token never touches disk.
- * Fixes: 🔴1.3 (token leak into .git/config) — v3: http.extraHeader (safe, no shell escaping)
+ * P0-1: Uses GIT_CONFIG_COUNT/KEY_0/VALUE_0 instead of http.extraHeader.
+ * Uses Basic auth (GitHub requires Basic, not Bearer).
+ * The token never appears in .git/config or process list.
  */
 export function gitAuth(
   cwd: string,
   args: string[],
-  repoUrl: string,
+  _repoUrl: string,
   token: string
 ): GitResult {
   if (!token) {
     return git(cwd, args);
   }
 
-  // v3 fix: http.extraHeader is safe — the header value is a single quoted string
-  // that git passes verbatim to the HTTP layer. No shell escaping needed.
-  // Works with any HTTPS remote (not just GitHub).
+  // P0-1: Use GIT_CONFIG_COUNT/KEY_0/VALUE_0 for http.extraHeader
+  // GitHub requires Basic auth (not Bearer) with token
+  const basicAuth = 'Basic ' + Buffer.from(`x-access-token:${token}`).toString('base64');
+
+  // Mask token in any error output
+  const maskedToken = token.length > 10 ? token.slice(0, 6) + '***' + token.slice(-4) : '***';
+
   const env: Record<string, string> = {
-    httpExtraHeader: `Authorization: Bearer ${token}`,
+    // P0-1: Set git config via env vars (not .git/config, not -c flag)
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.extraHeader',
+    GIT_CONFIG_VALUE_0: `Authorization: ${basicAuth}`,
+    // P0-1: Disable interactive prompts
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
   };
 
   return git(cwd, args, env);

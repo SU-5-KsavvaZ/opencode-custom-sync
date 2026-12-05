@@ -21,14 +21,57 @@ import { findGit, git } from './git.js';
 const LOCK_FILE = '.sync-state.lock';
 
 /**
- * Generate a stable machine UUID (once, persisted).
- * Fixes 🔵: was using md5(hostname+Date.now()) → new ID every run
+ * P0-3: Ensure the state directory exists inside .git/ (not in working tree).
+ * State files (.sync-state.json, .sync-state.lock) are stored here
+ * so they never appear in git status or get committed.
+ * Returns the repoDir unchanged if .git/opencode-sync already exists.
  */
-function getMachineId(): string {
-  const idPath = path.join(
-    path.dirname(process.env.OPENCODE_DATA_DIR || path.join(os.homedir(), '.config', 'opencode')),
-    'sync-machine-id'
-  );
+export function ensureStateDir(repoDir: string): void {
+  const gitDir = path.join(repoDir, '.git');
+  const stateDir = path.join(gitDir, 'opencode-sync');
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    // P0-3: Add state patterns to .git/info/exclude (doesn't touch user's .gitignore)
+    const excludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    const patterns = '\n# BEGIN opencode-sync\n' +
+      '.sync-state.json\n' +
+      '.sync-state.lock\n' +
+      '.sync-state.lock.*\n' +
+      '.sync-conflict-*\n' +
+      '*.enc\n' +
+      '.tools-registered-*\n' +
+      '# END opencode-sync\n';
+    try {
+      if (fs.existsSync(excludePath)) {
+        const existing = fs.readFileSync(excludePath, 'utf8');
+        if (!existing.includes('# BEGIN opencode-sync')) {
+          fs.appendFileSync(excludePath, patterns);
+        }
+      } else {
+        fs.writeFileSync(excludePath, patterns);
+      }
+    } catch { /* best effort */ }
+  } catch { /* best effort */ }
+}
+
+/**
+ * P0-3: Get the state file path — inside .git/opencode-sync/ if possible,
+ * otherwise falls back to repoDir (for repos without .git yet).
+ */
+function getStatePath(repoDir: string): string {
+  const gitStateDir = path.join(repoDir, '.git', 'opencode-sync');
+  if (fs.existsSync(gitStateDir)) return path.join(gitStateDir, SYNC_STATE_FILE);
+  // Fallback: inside repoDir (before .git is created)
+  return path.join(repoDir, SYNC_STATE_FILE);
+}
+
+/**
+ * Generate a stable machine UUID (once, persisted).
+ * P1-8: Fixed path — was using non-existent OPENCODE_DATA_DIR env var.
+ * Now stores in configDir/sync-machine-id.
+ */
+export function getMachineId(configDir: string): string {
+  const idPath = path.join(configDir, 'sync-machine-id');
 
   try {
     if (fs.existsSync(idPath)) {
@@ -88,16 +131,20 @@ function acquireLock(repoDir: string): (() => void) | null {
 
 /**
  * Load sync state from .sync-state.json.
+ * P0-3: State stored in .git/opencode-sync/ (inside .git, not in working tree).
+ * P1-8: Accepts configDir for machineId; returns fresh state only on corrupt JSON
+ * (not on missing file — that's normal for first run).
  */
-export function loadSyncState(repoDir: string): SyncState {
-  const statePath = path.join(repoDir, SYNC_STATE_FILE);
+export function loadSyncState(repoDir: string, configDir: string): SyncState {
+  ensureStateDir(repoDir);
+  const statePath = getStatePath(repoDir);
 
   try {
     if (fs.existsSync(statePath)) {
       const content = fs.readFileSync(statePath, 'utf8');
       const state = JSON.parse(content) as SyncState;
 
-      // Validate version — warn but continue
+      // P1-8: Validate version — warn but continue
       if (state.version !== SYNC_STATE_VERSION) {
         console.log('[warn] State version mismatch: expected ' +
           SYNC_STATE_VERSION + ', got ' + state.version);
@@ -106,20 +153,21 @@ export function loadSyncState(repoDir: string): SyncState {
       return state;
     }
   } catch (err) {
-    // Save corrupt file for debugging, return fresh state
+    // P1-8: Corrupt JSON — save for debugging, return fresh state
     const corruptPath = statePath + '.corrupt-' + Date.now();
     try {
       const content = fs.readFileSync(statePath, 'utf8');
       fs.writeFileSync(corruptPath, content);
       console.log('[warn] Corrupt sync state saved to: ' + corruptPath);
     } catch { /* ignore secondary error */ }
+    // Return fresh state — but machineId still needs configDir
   }
 
   // Create new state
   return {
     version: SYNC_STATE_VERSION,
     lastSync: 0,
-    machineId: getMachineId(),
+    machineId: getMachineId(configDir),
     hashes: {},
     pendingChanges: [],
   };
@@ -127,10 +175,14 @@ export function loadSyncState(repoDir: string): SyncState {
 
 /**
  * Save sync state atomically via tmp file + rename.
- * Fixes: 🟠2.5 — prevents corrupt state on crash/parallel writes
+ * P0-3: State stored in .git/opencode-sync/ (inside .git, not in working tree).
+ * P1-8: Lock held for entire write operation.
  */
 export function saveSyncState(repoDir: string, state: SyncState): void {
-  const statePath = path.join(repoDir, SYNC_STATE_FILE);
+  // P0-3: Ensure state dir exists inside .git/
+  ensureStateDir(repoDir);
+
+  const statePath = getStatePath(repoDir);
   const lockDir = path.dirname(statePath);
   if (!fs.existsSync(lockDir)) fs.mkdirSync(lockDir, { recursive: true });
   const releaseLock = acquireLock(repoDir);
@@ -172,9 +224,11 @@ export function saveSyncState(repoDir: string, state: SyncState): void {
 
 /**
  * Reset sync state (clear all hashes and pending changes).
+ * P0-3: State stored in .git/opencode-sync/.
  */
 export function resetSyncState(repoDir: string): void {
-  const statePath = path.join(repoDir, SYNC_STATE_FILE);
+  ensureStateDir(repoDir);
+  const statePath = getStatePath(repoDir);
 
   try {
     if (fs.existsSync(statePath)) {
@@ -188,16 +242,17 @@ export function resetSyncState(repoDir: string): void {
 
 /**
  * Get current status information.
- * Fixes: 🟠2.2 — computes hasUnpushed and hasUncommitted properly
+ * P0-3, P1-8: Updated to work with state in .git/opencode-sync/.
  */
-export function getSyncStatus(repoDir: string): {
+export function getSyncStatus(repoDir: string, configDir?: string): {
   lastSync: number;
   pendingChanges: string[];
   hasUncommitted: boolean;
   hasUnpushed: boolean;
   gitAvailable: boolean;
 } {
-  const state = loadSyncState(repoDir);
+  // P1-8: Pass configDir for machineId in loadSyncState
+  const state = loadSyncState(repoDir, configDir || '');
   let hasUncommitted = false;
   let hasUnpushed = false;
   let gitAvailable = true;
@@ -207,11 +262,12 @@ export function getSyncStatus(repoDir: string): {
     const res1 = git(repoDir, ['status', '--porcelain']);
     hasUncommitted = res1.exitCode === 0 && res1.stdout.length > 0;
 
-    // Check unpushed commits (local ahead of upstream)
+    // Check unpushed commits (local ahead of upstream) — avoid duplicate rev-list call
     const branch = git(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
     if (branch.exitCode === 0 && branch.stdout) {
-      hasUnpushed = git(repoDir, ['rev-list', '--count', `@{upstream}..${branch.stdout}`]).exitCode !== 0 ||
-        parseInt(git(repoDir, ['rev-list', '--count', `@{upstream}..${branch.stdout}`]).stdout, 10) > 0;
+      const upstreamCount = git(repoDir, ['rev-list', '--count', `@{upstream}..${branch.stdout}`]);
+      hasUnpushed = upstreamCount.exitCode !== 0 ||
+        parseInt(upstreamCount.stdout, 10) > 0;
     } else {
       // No HEAD — git might not be initialized
       gitAvailable = false;
