@@ -597,6 +597,10 @@ async function _syncCycle(
       // arrived via pull must not be silently overwritten by a stale local
       // copy). state.hashes['configs/<name>'] holds the last-known local hash,
       // which tells "local changed" apart from "local is stale".
+      // CR-28: sync.json is machine-local after bootstrap (never travels once
+      // both sides exist — it carries per-machine workspaceRoot); first
+      // sighting of any other config file adopts the REPO version instead of
+      // pushing a fresh-install default over the established config.
       for (const configFile of CONFIG_FILES) {
         const src = path.join(configDir, configFile);
         const dst = path.join(repoDir, 'configs', configFile);
@@ -627,6 +631,27 @@ async function _syncCycle(
         const repoHash = repoContent !== null ? sha256hex(repoContent) : null;
         const lastKnown = state.hashes[hashKey];
 
+        // CR-28: sync.json is machine-local once both sides exist — it carries
+        // machine-specific fields (workspaceRoot), and letting it travel would
+        // let one machine's value clobber another's (seen in production: a new
+        // machine's workspaceRoot edit was pulled down by the main machine and
+        // silently disabled the main machine's workspace track). Bootstrap
+        // above (repo→local when local is missing) and first publish (repo has
+        // no copy yet) still apply; after that it never travels in either
+        // direction. Edit it per machine; changes take effect on restart.
+        if (configFile === 'sync.json') {
+          if (repoHash === null) {
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.writeFileSync(dst, localContent);
+            state.hashes[hashKey] = localHash;
+            result.filesUpdated++;
+            console.log(`[info] Config published as bootstrap template: ${configFile}`);
+          } else {
+            result.filesSkipped++;
+          }
+          continue;
+        }
+
         result.filesProcessed++;
 
         if (repoHash === null) {
@@ -639,8 +664,21 @@ async function _syncCycle(
           // Identical → nothing to do (no commit spam)
           result.filesSkipped++;
           state.hashes[hashKey] = localHash;
-        } else if (lastKnown === undefined || lastKnown === repoHash) {
-          // Local changed (or first sighting) → local wins
+        } else if (lastKnown === undefined) {
+          // CR-28: first sighting on THIS machine (fresh/lost state) and the
+          // repo already holds an established version → REPO wins. A new
+          // machine's local config file is typically a fresh-install default
+          // (OpenCode creates opencode.json on first run); letting local win
+          // would push that default over the established config and clobber
+          // every other machine (seen in production: a 50-line default
+          // replaced a 534-line config in one cycle). Only a machine that
+          // KNOWS its local copy (lastKnown set) may overwrite the repo.
+          fs.writeFileSync(src, repoContent as string);
+          state.hashes[hashKey] = repoHash;
+          result.filesUpdated++;
+          console.log(`[info] Config adopted from repo (first sighting on this machine): ${configFile}`);
+        } else if (lastKnown === repoHash) {
+          // Repo untouched since last sighting, local changed → local wins
           fs.writeFileSync(dst, localContent);
           state.hashes[hashKey] = localHash;
           result.filesUpdated++;
