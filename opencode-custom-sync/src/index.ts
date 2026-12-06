@@ -29,7 +29,7 @@ import { startWatcher } from './watcher.js';
 import { getSyncStatus, resetSyncState, ensureStateDir, loadSyncState } from './state.js';
 import { git } from './git.js';
 import { loadJournal, restoreFile, tombstoneKey } from './deletions.js';
-import type { SyncConfig, SyncResult } from './types.js';
+import type { SyncConfig, SyncResult, PendingDeletion } from './types.js';
 
 /** Safe sync wrapper: skip if already running or in cooldown, never blocks OpenCode */
 async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResult | undefined> {
@@ -44,10 +44,10 @@ async function safeSync(ps: ProjectState, skipPull?: boolean): Promise<SyncResul
   }
   ps.syncRunning = true;
   try {
-    // Drain watcher-reported deletions; if the cycle fails midway the manifest
-    // diff on the next FULL cycle re-detects them (safety net).
-    const pendingDeletions = ps.pendingDeletions.splice(0, ps.pendingDeletions.length);
-    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.configDir, ps.workspaceRoot, skipPull, pendingDeletions);
+    // CR-10: pass the deletion queue BY REFERENCE — syncEngine drains it only
+    // after the tombstones are actually recorded. If the cycle aborts early
+    // (dirty tree / pull conflict) the entries survive for the next cycle.
+    const result = await syncEngine(ps.repoDir, ps.config, ps.dataDir, ps.configDir, ps.workspaceRoot, skipPull, ps.pendingDeletions);
     return result;
   } catch (err) {
     _log(`sync error: ${err instanceof Error ? err.message : String(err)}`);
@@ -74,8 +74,8 @@ interface ProjectState {
   watcherStop?: () => void;
   syncRunning: boolean;
   cooldownUntil: number;
-  /** Absolute paths the watcher reported as deleted — drained by the next sync */
-  pendingDeletions: string[];
+  /** Deletions the watcher reported — drained by the next sync cycle (CR-10) */
+  pendingDeletions: PendingDeletion[];
 }
 
 const projectStates = new Map<string, ProjectState>();
@@ -144,7 +144,11 @@ export default definePlugin({
       // of syncing a bogus/foreign path.
       let workspaceRoot = pluginConfig?.workspaceRoot as string | undefined;
       if (workspaceRoot && !fs.existsSync(workspaceRoot)) {
-        _log(`workspaceRoot does not exist here (${workspaceRoot}) — workspace track disabled on this machine`);
+        // CR-8 note: this happens on a new machine whose sync.json was
+        // bootstrapped from the repo (foreign workspaceRoot). Safe by design:
+        // the track is disabled instead of syncing a bogus path.
+        _log(`workspaceRoot does not exist here (${workspaceRoot}) — workspace track disabled on this machine. ` +
+          'Set your own workspaceRoot in sync.json and restart OpenCode to enable it');
         workspaceRoot = undefined;
       }
       const stateKey = workspaceRoot || dataDir;
@@ -219,9 +223,11 @@ export default definePlugin({
                 if (!ps) return { content: 'Plugin not initialized for this directory.' };
                 const status = await getSyncStatus(repoDir, configDir);
                 // M2: bail out only when there is truly nothing to push —
-                // unpushed commits (e.g. after a failed push) must still be pushed
-                if (status.gitAvailable && !status.hasUncommitted && !status.hasUnpushed) {
-                  return { content: 'Nothing to push: no uncommitted changes and no unpushed commits.' };
+                // unpushed commits (e.g. after a failed push) must still be pushed.
+                // CR-4 note: also require an empty deletion queue — a push cycle
+                // applies pending tombstones, so it must not be skipped.
+                if (status.gitAvailable && !status.hasUncommitted && !status.hasUnpushed && ps.pendingDeletions.length === 0) {
+                  return { content: 'Nothing to push: no uncommitted changes, no unpushed commits, no pending deletions.' };
                 }
                 // skipPull=true: only commit and push, don't pull first
                 const result = await safeSync(ps, true);
@@ -370,11 +376,20 @@ export default definePlugin({
               _log(`${changes.length} file(s) changed, auto-sync triggered`);
               const ps = projectStates.get(stateKey);
               if (ps) {
-                // Queue deletions — the sync cycle turns them into tombstones
-                for (const c of changes) {
-                  if (c.eventType === 'delete') ps.pendingDeletions.push(c.filePath);
+                // Queue deletions — the sync cycle turns them into tombstones.
+                // CR-5: keep the watcher EVENT time (c.timestamp) as `at`; it
+                // becomes the tombstone deletedAt so a file recreated/modified
+                // before the sync runs wins over the deletion (the sync skips
+                // recording when the file exists again).
+                if (config.deletions?.enabled !== false) {
+                  for (const c of changes) {
+                    if (c.eventType === 'delete') {
+                      ps.pendingDeletions.push({ path: c.filePath, at: c.timestamp });
+                    }
+                  }
                 }
-                await safeSync(ps, true); // push-mode cycle: pull + upload, no repo→local
+                // CR-9: push-mode cycle — upload/delete only, NO pull, no repo→local
+                await safeSync(ps, true);
               }
             },
             debounceMs,

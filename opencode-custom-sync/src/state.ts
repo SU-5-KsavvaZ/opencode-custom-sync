@@ -40,6 +40,11 @@ export function ensureStateDir(repoDir: string): void {
       '.sync-state.lock.*\n' +
       '*.sync-conflict-*\n' +
       '.tools-registered-*\n' +
+      // CR-9: manifest.json normally lives in .git/opencode-sync/ (never
+      // committed); this guard covers the working-tree fallback path so it
+      // can never be committed by `git add -A`.
+      'manifest.json\n' +
+      'manifest.json.*\n' +
       '# END opencode-sync\n';
     try {
       if (fs.existsSync(excludePath)) {
@@ -282,7 +287,10 @@ export function getSyncStatus(repoDir: string, configDir?: string): {
       // Previously a missing upstream made rev-list fail and we reported true.
       const hasUpstream = git(repoDir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']);
       if (hasUpstream.exitCode === 0 && hasUpstream.stdout) {
-        const upstreamCount = git(repoDir, ['rev-list', '--count', '@{upstream}']);
+        // CR-4 (CODE-REVIEW-2): count commits AHEAD of upstream, not the whole
+        // upstream history. `rev-list --count @{upstream}` counts every commit
+        // reachable from upstream (always > 0), so hasUnpushed was always true.
+        const upstreamCount = git(repoDir, ['rev-list', '--count', '@{upstream}..HEAD']);
         hasUnpushed = upstreamCount.exitCode === 0 && parseInt(upstreamCount.stdout, 10) > 0;
       }
       // no upstream → nothing is tracked anywhere; report false, not a lie

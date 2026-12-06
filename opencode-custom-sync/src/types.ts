@@ -88,6 +88,15 @@ export interface SyncResult {
   deletionsThrottled?: boolean;
 }
 
+/** A deletion reported by the watcher, queued for the next sync cycle.
+ *  CR-5 (CODE-REVIEW-2): `at` is the time of the watcher EVENT, not of the
+ *  sync cycle — it becomes the tombstone's `deletedAt`, so a file recreated
+ *  or modified during the queue→sync window wins over the deletion. */
+export interface PendingDeletion {
+  path: string;
+  at: number;
+}
+
 /** State file for tracking sync progress (per machine, never committed) */
 export interface SyncState {
   version: number;
@@ -103,4 +112,3 @@ export interface SyncState {
 
 export const SYNC_STATE_VERSION = 3;
 export const SYNC_STATE_FILE = '.sync-state.json';
-export const SYNC_CONFEXT_FILE = '.sync-conflict-';

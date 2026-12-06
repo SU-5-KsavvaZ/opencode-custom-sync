@@ -142,9 +142,6 @@ export function gitAuth(
   // GitHub requires Basic auth (not Bearer) with token
   const basicAuth = 'Basic ' + Buffer.from(`x-access-token:${token}`).toString('base64');
 
-  // Mask token in any error output
-  const maskedToken = token.length > 10 ? token.slice(0, 6) + '***' + token.slice(-4) : '***';
-
   const env: Record<string, string> = {
     // P0-1: Set git config via env vars (not .git/config, not -c flag)
     GIT_CONFIG_COUNT: '1',

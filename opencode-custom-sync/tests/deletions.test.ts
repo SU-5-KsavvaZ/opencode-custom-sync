@@ -209,19 +209,29 @@ describe('applyJournal', () => {
     expect(state.appliedTombstones).toHaveLength(1);
   });
 
-  it('throttles huge batches and applies nothing', () => {
+  it('CR-16: caps a huge batch at maxPerCycle and keeps the rest pending', () => {
     const state = makeState();
+    // 11 tombstones with distinct, ordered deletedAt values
+    const base = Date.now() - 10_000;
     const entries = Array.from({ length: 11 }, (_, i) => ({
       area: 'workspace' as const,
       rel: `f${i}.txt`,
-      deletedAt: Date.now(),
+      deletedAt: base + i * 1000,
       machineId: 'm2',
     }));
     saveJournal(repoDir, entries);
-    const res = applyJournal(repoDir, state, roots, 10, Date.now() - 1000);
+    const res = applyJournal(repoDir, state, roots, 10, base - 1000);
     expect(res.throttled).toBe(true);
+    // oldest 10 are applied (files do not exist locally → markers only),
+    // the newest one stays pending for the next cycle
     expect(res.deleted).toHaveLength(0);
-    expect(state.appliedTombstones).toHaveLength(0);
+    expect(res.remaining).toBe(1);
+    expect(state.appliedTombstones).toHaveLength(10);
+    // second cycle drains the remainder
+    const res2 = applyJournal(repoDir, state, roots, 10, base - 1000);
+    expect(res2.throttled).toBe(false);
+    expect(res2.remaining).toBe(0);
+    expect(state.appliedTombstones).toHaveLength(11);
   });
 
   it('does not re-apply already-applied tombstones', () => {
@@ -269,6 +279,30 @@ describe('manifest', () => {
 
   it('manifestKey matches the scanAreaFiles output shape', () => {
     expect(manifestKey('workspace', 'src/a.ts')).toBe('workspace:src/a.ts');
+  });
+
+  it('CR-15: scanAreaFiles reports unreadable files via readErrors instead of dropping them', () => {
+    fs.writeFileSync(path.join(workspaceRoot, 'good.txt'), 'hello');
+    fs.writeFileSync(path.join(workspaceRoot, 'bad.txt'), 'locked');
+
+    const readErrors = new Set<string>();
+    const files = scanAreaFiles(
+      workspaceRoot,
+      (p) => {
+        if (p.endsWith('bad.txt')) throw new Error('simulated AV lock / offline placeholder');
+        return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+      },
+      () => false,
+      readErrors
+    );
+
+    // good file hashed normally; bad file absent from the result BUT reported
+    expect(files['good.txt']).toBeDefined();
+    expect(files['bad.txt']).toBeUndefined();
+    expect(readErrors.has('bad.txt')).toBe(true);
+    // without the out-param the old behaviour (silent drop) still holds
+    const files2 = scanAreaFiles(workspaceRoot, () => { throw new Error('x'); }, () => false);
+    expect(Object.keys(files2)).toHaveLength(0);
   });
 });
 

@@ -27,6 +27,10 @@ const IGNORE_PATTERNS = [
   /\/dist\//,
   /opencode-custom-sync(\/|\\)/,
   /\.(exe|dll|so|o|obj|pyc|class|jar)$/i,
+  // SQLite sidecar/journal files — never synced anywhere (see workspace-sync
+  // ALWAYS_EXCLUDE and session-sync exclusions); watching them only causes
+  // churn. The main .db file is NOT ignored: workspace sync ships it on purpose.
+  /\.(db-wal|db-shm|db-journal|sqlite-journal|sqlite-wal|sqlite-shm)$/i,
   // OpenCode's own config — changes here trigger catalog refresh, not real sync changes
   /^.*[/\\]opencode\.json($|\.map$)/i,
   // The sync repo itself — not a workspace file

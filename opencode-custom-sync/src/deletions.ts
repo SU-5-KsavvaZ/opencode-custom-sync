@@ -152,30 +152,121 @@ export function saveJournal(repoDir: string, entries: Tombstone[]): void {
   }
 }
 
+/**
+ * CR-7 (CODE-REVIEW-2): auto-resolve a rebase conflict that is confined to
+ * `tombstones.json`. Two machines that recorded deletions before their first
+ * pull both commit their own journal version → `pull --rebase` conflicts →
+ * without this, sync deadlocks until manual resolution (push is rejected
+ * non-fast-forward, full cycles abort).
+ *
+ * Strategy: union-merge the entries of both conflict stages (:2 ours / :3
+ * theirs), dedupe by tombstoneKey, then the standard saveJournal pruning.
+ * If ANY other file conflicts, or the merge fails, the rebase is aborted and
+ * false is returned (the caller keeps its manual-resolution error path).
+ */
+export function resolveTombstoneConflict(
+  repoDir: string,
+  gitRun: (cwd: string, args: string[]) => { exitCode: number; stdout: string; stderr?: string }
+): boolean {
+  // Any failure leaves the repo mid-rebase — ALWAYS abort so the caller (or
+  // the next cycle) starts from a clean tree. The function is self-contained:
+  // on false the rebase is already over.
+  const fail = (): boolean => {
+    try { gitRun(repoDir, ['rebase', '--abort']); } catch { /* ignore */ }
+    return false;
+  };
+  try {
+    // 1. The conflict must be confined to tombstones.json — otherwise manual.
+    const conflicts = gitRun(repoDir, ['diff', '--name-only', '--diff-filter=U']);
+    if (conflicts.exitCode !== 0) return fail();
+    const files = conflicts.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (files.length === 0) return fail();
+    const foreign = files.filter((f) => f.replace(/\\/g, '/') !== TOMBSTONES_FILE);
+    if (foreign.length > 0) return fail();
+
+    // 2. Read both stages of the journal. Missing/corrupt side → contribute nothing.
+    const readStage = (stage: number): Tombstone[] => {
+      const res = gitRun(repoDir, ['show', ':' + stage + ':' + TOMBSTONES_FILE]);
+      if (res.exitCode !== 0) return [];
+      try {
+        const parsed = JSON.parse(res.stdout) as TombstoneJournal;
+        if (!parsed || !Array.isArray(parsed.entries)) return [];
+        return parsed.entries.filter(
+          (e) => e && typeof e.rel === 'string' && typeof e.area === 'string' && typeof e.deletedAt === 'number'
+        );
+      } catch {
+        return [];
+      }
+    };
+    const ours = readStage(2);
+    const theirs = readStage(3);
+
+    // 3. Union-merge, dedupe by identity, prune (saveJournal does the pruning).
+    const byKey = new Map<string, Tombstone>();
+    for (const e of ours) byKey.set(tombstoneKey(e), e);
+    for (const e of theirs) byKey.set(tombstoneKey(e), e);
+    saveJournal(repoDir, Array.from(byKey.values()));
+
+    // 4. Stage the merged journal and continue the rebase non-interactively.
+    const add = gitRun(repoDir, ['add', TOMBSTONES_FILE]);
+    if (add.exitCode !== 0) return fail();
+    const cont = gitRun(repoDir, ['-c', 'core.editor=true', 'rebase', '--continue']);
+    if (cont.exitCode !== 0) {
+      const err = (cont.stderr || '').toLowerCase();
+      // The replayed commit became empty after the union-merge (its entries
+      // already exist upstream) — dropping it is safe.
+      if (err.includes('no changes') || err.includes('nothing to commit') || err.includes('empty')) {
+        const skip = gitRun(repoDir, ['rebase', '--skip']);
+        if (skip.exitCode !== 0) return fail();
+        return true;
+      }
+      return fail();
+    }
+    return true;
+  } catch {
+    return fail();
+  }
+}
+
 export interface RecordResult {
   tombstone: Tombstone;
   repoRemoved: boolean;
 }
 
-/** Record a deletion by (area, rel): append tombstone + remove the repo copy. */
+/** Record a deletion by (area, rel): append tombstone + remove the repo copy.
+ *  CR-5 (CODE-REVIEW-2): `deletedAt` should be the time of the WATCHER EVENT,
+ *  not of the sync cycle — otherwise a file the user recreated during the
+ *  queue→sync window gets stamped with a later time and the recreate guard
+ *  (mtime > deletedAt) fails to protect it. When the same path is re-recorded
+ *  (delete → recreate → delete again), the existing entry is refreshed so the
+ *  newest deletion time wins on every machine. */
 export function recordDeletionByArea(
   repoDir: string,
   machineId: string,
   area: SyncArea,
   rel: string,
-  existing: Tombstone[]
+  existing: Tombstone[],
+  deletedAt?: number
 ): RecordResult | null {
   if (!rel) return null;
 
   // Deduplicate: the same path may be reported twice before the next commit
-  const already = existing.some((e) => e.area === area && e.rel === rel);
-  const tombstone: Tombstone = {
-    area,
-    rel,
-    deletedAt: Date.now(),
-    machineId,
-  };
-  if (!already) existing.push(tombstone);
+  const already = existing.find((e) => e.area === area && e.rel === rel);
+  const when = deletedAt ?? Date.now();
+  let tombstone: Tombstone;
+  if (already) {
+    already.deletedAt = when;
+    already.machineId = machineId;
+    tombstone = already;
+  } else {
+    tombstone = {
+      area,
+      rel,
+      deletedAt: when,
+      machineId,
+    };
+    existing.push(tombstone);
+  }
 
   let repoRemoved = false;
   const rp = path.join(repoDir, repoPathFor(area, rel));
@@ -200,17 +291,18 @@ export function recordDeletion(
   machineId: string,
   absPath: string,
   roots: SyncRoots,
-  existing: Tombstone[]
+  existing: Tombstone[],
+  deletedAt?: number
 ): RecordResult | null {
   const cls = classifyPath(absPath, roots);
   if (!cls) return null;
-  return recordDeletionByArea(repoDir, machineId, cls.area, cls.rel, existing);
+  return recordDeletionByArea(repoDir, machineId, cls.area, cls.rel, existing, deletedAt);
 }
 
 export interface ApplyResult {
   /** Local files deleted because of a tombstone. */
   deleted: string[];
-  /** True when the safety valve stopped the batch (nothing was applied). */
+  /** True when the batch was capped at maxPerCycle (the rest stays pending). */
   throttled: boolean;
   /** Tombstones not yet applied on this machine (incl. offline-skipped). */
   pendingCount: number;
@@ -218,6 +310,9 @@ export interface ApplyResult {
    *  ("deletions made while a machine was offline do not take effect") they
    *  are reported but never applied automatically. */
   skippedOffline: number;
+  /** CR-16 (CODE-REVIEW-3): tombstones left pending because the batch was
+   *  capped at maxPerCycle — they are applied on the next cycle. */
+  remaining: number;
 }
 
 /**
@@ -235,9 +330,12 @@ export function applyJournal(
   maxPerCycle: number,
   startupTime: number
 ): ApplyResult {
-  const result: ApplyResult = { deleted: [], throttled: false, pendingCount: 0, skippedOffline: 0 };
+  const result: ApplyResult = { deleted: [], throttled: false, pendingCount: 0, skippedOffline: 0, remaining: 0 };
   const applied = new Set(state.appliedTombstones ?? []);
-  const pendingAll = loadJournal(repoDir).filter((e) => !applied.has(tombstoneKey(e)));
+  const pendingAll = loadJournal(repoDir)
+    .filter((e) => !applied.has(tombstoneKey(e)))
+    // CR-16: oldest first, so a capped batch drains the oldest tombstones.
+    .sort((a, b) => a.deletedAt - b.deletedAt);
   result.pendingCount = pendingAll.length;
   if (pendingAll.length === 0) return result;
 
@@ -245,13 +343,22 @@ export function applyJournal(
   result.skippedOffline = pendingAll.length - pending.length;
   if (pending.length === 0) return result;
 
-  // Safety valve: a huge batch usually means a tombstone storm, not user intent.
+  // CR-16 (CODE-REVIEW-3): safety valve caps the batch at maxPerCycle, but
+  // the excess stays PENDING and is applied on the next cycle (oldest first,
+  // which is the natural order of pendingAll). The old "stop everything"
+  // behaviour deadlocked deletions for up to 30 days when a single directory
+  // with >maxPerCycle files was removed — one tombstone storm blocked all
+  // future deletions, including small legitimate ones.
+  // Storm protection is still provided by the offline gate above: a burst of
+  // tombstones created while this machine was offline is reported, not applied.
+  let batch = pending;
   if (pending.length > maxPerCycle) {
     result.throttled = true;
-    return result;
+    batch = pending.slice(0, maxPerCycle);
+    result.remaining = pending.length - maxPerCycle;
   }
 
-  for (const entry of pending) {
+  for (const entry of batch) {
     const local = localPathFor(entry.area, entry.rel, roots);
     applied.add(tombstoneKey(entry));
     if (!local) continue;
@@ -272,15 +379,25 @@ export function applyJournal(
 }
 
 /**
- * Find the newest commit that still contained a path, so it can be restored.
- * Returns the commit hash, or null when git has no record of the path.
+ * Find the newest commit that still CONTAINED a path, so it can be restored.
+ * CR-3 (CODE-REVIEW-2): `git log -1 -- <path>` returns the last commit that
+ * TOUCHED the path — in the normal tombstone flow that is the DELETION commit,
+ * whose tree has no such path, and `git checkout <it> -- <path>` then fails
+ * with "pathspec did not match". Walk the log newest-first and return the
+ * first commit where the path actually exists (`git cat-file -e` exit 0).
+ * Returns null when git has no record of the path.
  */
 export function findLastCommitWithFile(repoDir: string, repoRelPath: string, gitRun: (cwd: string, args: string[]) => { exitCode: number; stdout: string }): string | null {
-  const res = gitRun(repoDir, [
-    'log', '--all', '-1', '--format=%H', '--', repoRelPath.replace(/\\/g, '/'),
-  ]);
+  const p = repoRelPath.replace(/\\/g, '/');
+  const res = gitRun(repoDir, ['log', '--all', '-30', '--format=%H', '--', p]);
   if (res.exitCode !== 0 || !res.stdout.trim()) return null;
-  return res.stdout.trim().split('\n')[0];
+  for (const raw of res.stdout.trim().split('\n')) {
+    const commit = raw.trim();
+    if (!commit) continue;
+    const exists = gitRun(repoDir, ['cat-file', '-e', commit + ':' + p]);
+    if (exists.exitCode === 0) return commit;
+  }
+  return null;
 }
 
 // ============================================================
@@ -338,11 +455,18 @@ export function manifestKey(area: SyncArea, rel: string): string {
 /**
  * Scan a local directory recursively and return "<rel>" → sha256 for every
  * file that passes the exclude patterns. Used for workspace and plugins areas.
+ *
+ * CR-15 (CODE-REVIEW-3): when `readErrors` is provided, relative paths whose
+ * content could not be read (OneDrive placeholder offline, antivirus lock,
+ * permissions) are recorded there instead of being silently dropped. The
+ * manifest diff MUST treat such keys as "unknown", not "deleted" — otherwise
+ * a transient read failure propagates a deletion to every other machine.
  */
 export function scanAreaFiles(
   root: string,
   hashFile: (absPath: string) => string,
-  isExcluded: (rel: string) => boolean
+  isExcluded: (rel: string) => boolean,
+  readErrors?: Set<string>
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (!root || !fs.existsSync(root)) return out;
@@ -358,13 +482,21 @@ export function scanAreaFiles(
       const full = path.join(dir, entry.name);
       const rel = path.relative(root, full).replace(/\\/g, '/');
       if (entry.isDirectory()) {
-        if (isExcluded(rel + '/')) continue;
+        // CR-6 (CODE-REVIEW-2): check the directory by its BASENAME too (same
+        // semantics as workspace-sync.listFiles) — otherwise nested excluded
+        // directories (e.g. src/node_modules/) are traversed and hashed every
+        // cycle, wasting time and producing phantom tombstones for files that
+        // are never synced.
+        if (isExcluded(rel + '/') || isExcluded(entry.name + '/')) continue;
         scan(full);
       } else if (entry.isFile()) {
         if (isExcluded(rel)) continue;
         try {
           out[rel] = hashFile(full);
-        } catch { /* unreadable file — skip */ }
+        } catch {
+          // CR-15: unreadable file — report it, do NOT treat as deleted.
+          if (readErrors) readErrors.add(rel);
+        }
       }
     }
   }
@@ -433,7 +565,17 @@ export function restoreFile(
     return { ok: false, message: `git checkout failed for ${repoRel}: ${(checkout.stderr || '').trim() || 'exit ' + checkout.exitCode}` };
   }
 
-  // 2. Copy repo copy back to the local location
+  // 2. Drop tombstones for this path — the deletion is undone.
+  // CR-11 (CODE-REVIEW-2): this MUST run before any early return below —
+  // otherwise a leftover tombstone deletes the restored file again on other
+  // machines (they have not applied it yet).
+  try {
+    const journal = loadJournal(repoDir);
+    const kept = journal.filter((e) => !(e.area === target.area && e.rel === target.rel));
+    if (kept.length !== journal.length) saveJournal(repoDir, kept);
+  } catch { /* journal cleanup is best-effort */ }
+
+  // 3. Copy repo copy back to the local location
   const local = localPathFor(target.area, target.rel, roots);
   if (!local) {
     return { ok: true, message: `Restored in repo (${repoRel}); local area root unknown — copy manually if needed` };
@@ -448,13 +590,6 @@ export function restoreFile(
   } catch (err) {
     return { ok: false, message: `Restored in repo but local copy failed: ${(err as Error).message}` };
   }
-
-  // 3. Drop tombstones for this path — the deletion is undone
-  try {
-    const journal = loadJournal(repoDir);
-    const kept = journal.filter((e) => !(e.area === target.area && e.rel === target.rel));
-    if (kept.length !== journal.length) saveJournal(repoDir, kept);
-  } catch { /* journal cleanup is best-effort */ }
 
   return { ok: true, message: `Restored ${target.rel} from ${commit.slice(0, 8)} — local: ${local}` };
 }

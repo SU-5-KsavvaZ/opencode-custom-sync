@@ -25,7 +25,8 @@
 // v2 (deletions): M7 RESOLVED — deletions propagate via tombstones.json
 //   journal (committed) + git history (deleted content lives only in history).
 //   Modes: 'full' (startup / sync_pull): pull + repo→local + local→repo;
-//          'push' (watcher): pull + local→repo only — no repo→local resurrection.
+//          'push' (watcher / sync_push): upload/delete only — no pull, no
+//          repo→local (no resurrection). CR-9: comments matched to code.
 //   Detection: watcher delete events (runtime) + persistent manifest diff
 //   (deletions made while OpenCode was off, full cycles only).
 // ============================================================
@@ -33,7 +34,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import type { SyncConfig, SyncResult } from './types.js';
+import type { SyncConfig, SyncResult, PendingDeletion } from './types.js';
 import { syncSessions } from './session-sync.js';
 import { syncWorkspace, syncPluginsDir, listFiles, buildExcludes } from './workspace-sync.js';
 import { loadSyncState, saveSyncState, ensureStateDir } from './state.js';
@@ -41,7 +42,8 @@ import { git, gitAuth, hasUncommittedChanges, getCurrentCommit } from './git.js'
 import { encrypt, decrypt } from './crypto.js';
 import {
   loadJournal, saveJournal, recordDeletion, recordDeletionByArea, applyJournal,
-  scanAreaFiles, loadManifest, saveManifest, manifestKey,
+  scanAreaFiles, loadManifest, saveManifest, manifestKey, resolveTombstoneConflict,
+  classifyPath, repoPathFor,
   type SyncRoots, type SyncArea,
 } from './deletions.js';
 import { matchesExclude } from './file-sync.js';
@@ -64,20 +66,28 @@ const syncingRepos = new Set<string>();
  * - Set user.name and user.email (local to repoDir)
  * - Add origin remote (only if not already set)
  * - Fetch from origin (for first-time clone)
+ * - CR-14 (CODE-REVIEW-3): align the current branch with `branch`
  * All git commands use git() with P0-1 auth env vars.
  */
-function ensureRepo(repoDir: string, repoUrl: string, token: string): void {
+export function ensureRepo(repoDir: string, repoUrl: string, token: string, branch?: string): void {
   const gitDir = path.join(repoDir, '.git');
-  const needsInit = !fs.existsSync(gitDir);
-
-  // git config — always run (idempotent)
-  git(repoDir, ['config', 'user.name', 'OpenCode Sync']);
-  git(repoDir, ['config', 'user.email', 'opencode-sync@localhost']);
+  // CR-1 (CODE-REVIEW-2): a FAKE .git directory can exist — loadSyncState's
+  // ensureStateDir creates repoDir/.git/opencode-sync/ before this runs, so the
+  // mere existence of .git does not mean the repo was initialized. Judge by
+  // .git/HEAD (the real marker). `git init` inside an existing .git correctly
+  // initializes the repo (verified empirically).
+  const needsInit = !fs.existsSync(path.join(gitDir, 'HEAD'));
 
   if (needsInit) {
     console.log('[info] Initializing sync repository...');
     git(repoDir, ['init']);
   }
+
+  // CR-2 (CODE-REVIEW-2): git config must run AFTER init — on a fresh repo it
+  // fails with "not a git directory" before initialization.
+  // Always run (idempotent).
+  git(repoDir, ['config', 'user.name', 'OpenCode Sync']);
+  git(repoDir, ['config', 'user.email', 'opencode-sync@localhost']);
 
   // Add origin if not present
   const remoteResult = git(repoDir, ['remote', 'get-url', 'origin']);
@@ -98,6 +108,31 @@ function ensureRepo(repoDir: string, repoUrl: string, token: string): void {
     const msg = classifyGitError(fetchResult.stderr, fetchResult.exitCode);
     if (!msg.includes('Repository not found') && !fetchResult.stderr.includes('did not match any file')) {
       console.log('[warn] Fetch note: ' + (msg || 'remote unavailable'));
+    }
+  }
+
+  // CR-14 (CODE-REVIEW-3): align the current branch with config.repo.branch.
+  // `git init` creates a branch from init.defaultBranch (often `master`), but
+  // pull/push hard-target config.repo.branch (default `main`). On machines
+  // where the two differ, push fails with "src refspec <branch> does not match
+  // any" and commits silently pile up (deadlock). Rename the current branch —
+  // `-M` preserves local commits; divergence from the remote is resolved by
+  // the next `pull --rebase`. Unborn branches may need the checkout fallback.
+  if (branch) {
+    const curRes = git(repoDir, ['branch', '--show-current']);
+    const cur = curRes.stdout.trim();
+    if (curRes.exitCode === 0 && cur && cur !== branch) {
+      let ren = git(repoDir, ['branch', '-M', branch]);
+      if (ren.exitCode !== 0) {
+        // Unborn branch or other failure — force-create/switch instead.
+        ren = git(repoDir, ['checkout', '-B', branch]);
+      }
+      if (ren.exitCode === 0) {
+        console.log(`[info] Aligned local branch "${cur}" → "${branch}" (config.repo.branch).`);
+      } else {
+        console.log('[warn] Could not align local branch with "' + branch + '": ' +
+          ((ren.stderr || '').trim() || 'exit ' + ren.exitCode));
+      }
     }
   }
 
@@ -172,7 +207,7 @@ export async function syncEngine(
   configDir: string, // P0-5: config directory (separate from dataDir)
   workspaceRoot?: string,  // Fixes 🟠2.1: separate from localDataDir
   skipPull?: boolean,  // true → 'push' mode (watcher/sync_push): no repo→local pass
-  pendingDeletions?: string[]  // absolute paths the watcher reported as deleted
+  pendingDeletions?: PendingDeletion[]  // watcher-reported deletions (path + event time)
 ): Promise<SyncResult> {
   // Internal lock: prevent concurrent syncEngine calls for same repoDir
   if (syncingRepos.has(repoDir)) {
@@ -197,7 +232,7 @@ async function _syncCycle(
   configDir: string,
   workspaceRoot?: string,
   skipPull?: boolean,
-  pendingDeletions?: string[]
+  pendingDeletions?: PendingDeletion[]
 ): Promise<SyncResult> {
   const result: SyncResult = {
       success: true,
@@ -211,7 +246,8 @@ async function _syncCycle(
 
   const token = config.auth.token || '';
   // 'full': startup / sync_pull — pull + repo→local + local→repo
-  // 'push': watcher / sync_push — pull + local→repo only (no resurrection)
+  // 'push': watcher / sync_push — local→repo only: NO pull, NO repo→local
+  //   (runtime cycles must not resurrect deleted/old files)
   const mode: 'full' | 'push' = skipPull ? 'push' : 'full';
   const delCfg = config.deletions ?? { enabled: true, maxPerCycle: 100 };
   const roots: SyncRoots = {
@@ -226,7 +262,23 @@ async function _syncCycle(
 
   try {
     // ── Step -1: P0-2: Ensure repo is initialized ──
-    ensureRepo(repoDir, config.repo.url, token);
+    ensureRepo(repoDir, config.repo.url, token, config.repo.branch);
+
+    // ── Step -0.5: CR-18 (CODE-REVIEW-3): recover from an abandoned rebase ──
+    // If a previous cycle was killed mid-rebase (crash/power loss), the next
+    // pull fails with "rebase in progress" — which is neither CONFLICT nor
+    // auth, so the cycle would continue on a mid-rebase tree. Abort it first.
+    for (const marker of ['rebase-merge', 'rebase-apply']) {
+      if (fs.existsSync(path.join(repoDir, '.git', marker))) {
+        console.log('[warn] Abandoned rebase detected — running git rebase --abort.');
+        const abortRes = git(repoDir, ['rebase', '--abort']);
+        if (abortRes.exitCode !== 0) {
+          console.log('[warn] git rebase --abort failed: ' +
+            ((abortRes.stderr || '').trim() || 'exit ' + abortRes.exitCode));
+        }
+        break;
+      }
+    }
 
     // ── Step 0: P0-3: Check for dirty working tree (tracked files only) ──
     // Only check before pull, and skip when skipPull=true (watcher-triggered)
@@ -252,28 +304,42 @@ async function _syncCycle(
 
       if (pullResult.exitCode !== 0) {
         const msg = classifyGitError(pullResult.stderr, pullResult.exitCode);
-        if (pullResult.stderr.includes('CONFLICT') || msg.includes('merge conflict')) {
-          console.log('[warn] Merge conflict during pull — aborting rebase.');
-          git(repoDir, ['rebase', '--abort']);
-          result.errors.push(msg || 'Git merge conflict during pull');
-          result.success = false;
-          return result;
-        }
-        if (msg.includes('Authentication failed')) {
+        // CR-13 (CODE-REVIEW-2 re-review): git 2.47+ prints "CONFLICT (content): ..."
+        // on STDOUT, older versions on stderr — check BOTH or conflict detection
+        // silently stops working and the cycle continues mid-rebase.
+        const isConflict =
+          pullResult.stdout.includes('CONFLICT') ||
+          pullResult.stderr.includes('CONFLICT') ||
+          msg.includes('merge conflict');
+        if (isConflict) {
+          // CR-7 (CODE-REVIEW-2): a conflict confined to tombstones.json is
+          // auto-resolved (union merge of both journal sides); anything else
+          // keeps the manual-resolution path.
+          // resolveTombstoneConflict aborts the rebase itself when it refuses.
+          if (resolveTombstoneConflict(repoDir, git)) {
+            console.log('[info] tombstones.json conflict auto-resolved (union merge); rebase completed.');
+          } else {
+            console.log('[warn] Merge conflict during pull — rebase aborted, manual resolution needed.');
+            result.errors.push('Git merge conflict during pull outside tombstones.json — resolve manually, then run sync_pull');
+            result.success = false;
+            return result;
+          }
+        } else if (msg.includes('Authentication failed')) {
           console.log('[error] ' + msg);
           result.errors.push(msg);
           result.success = false;
           return result;
-        }
-        // Acceptable outcomes
-        if (pullResult.stderr.includes('Already up to date') ||
-            pullResult.stderr.includes('nothing to fetch')) {
-          console.log('[info] Already up to date.');
-        } else if (pullResult.stderr.includes('did not match any file') ||
-                   pullResult.stderr.includes('refusing to merge')) {
-          console.log('[info] First pull — no upstream yet, proceeding.');
         } else {
-          console.log('[info] Pull note: ' + (msg || pullResult.stderr));
+          // Acceptable outcomes
+          if (pullResult.stderr.includes('Already up to date') ||
+              pullResult.stderr.includes('nothing to fetch')) {
+            console.log('[info] Already up to date.');
+          } else if (pullResult.stderr.includes('did not match any file') ||
+                     pullResult.stderr.includes('refusing to merge')) {
+            console.log('[info] First pull — no upstream yet, proceeding.');
+          } else {
+            console.log('[info] Pull note: ' + (msg || pullResult.stderr));
+          }
         }
       } else {
         console.log('[info] Pull successful.');
@@ -300,25 +366,46 @@ async function _syncCycle(
 
       // Build current file map for manifest-covered areas
       const current: Record<string, string> = {};
+      // CR-15 (CODE-REVIEW-3): files whose content could not be read this
+      // cycle (OneDrive placeholder offline, AV lock, permissions). They are
+      // NOT deletions: the manifest diff skips them and the previous manifest
+      // entry is carried over, so a transient read failure never propagates a
+      // deletion to other machines. Keys are manifest keys ("<area>:<rel>").
+      const readErrorKeys = new Set<string>();
       const activeAreas = new Set<string>();
       const wsExcludes = buildExcludes(config);
       if (config.tracks.workspace && workspaceRoot && fs.existsSync(workspaceRoot)) {
         activeAreas.add('workspace');
-        const wsFiles = scanAreaFiles(workspaceRoot, hashFile, (rel) => matchesExclude(rel, wsExcludes));
+        const wsReadErrors = new Set<string>();
+        const wsFiles = scanAreaFiles(workspaceRoot, hashFile, (rel) => matchesExclude(rel, wsExcludes), wsReadErrors);
         for (const [rel, h] of Object.entries(wsFiles)) current[manifestKey('workspace', rel)] = h;
+        for (const rel of wsReadErrors) readErrorKeys.add(manifestKey('workspace', rel));
       }
       activeAreas.add('plugins');
       const pluginRoot = path.join(configDir, 'plugins');
       if (fs.existsSync(pluginRoot)) {
+        const plugReadErrors = new Set<string>();
         const plugFiles = scanAreaFiles(pluginRoot, hashFile, (rel) =>
-          matchesExclude(rel, ['node_modules/', '.git/', '*.sync-conflict-*']));
+          matchesExclude(rel, ['node_modules/', '.git/', '*.sync-conflict-*']), plugReadErrors);
         for (const [rel, h] of Object.entries(plugFiles)) current[manifestKey('plugins', rel)] = h;
+        for (const rel of plugReadErrors) readErrorKeys.add(manifestKey('plugins', rel));
       }
       activeAreas.add('configs');
       for (const configFile of CONFIG_FILES) {
         const p = path.join(configDir, configFile);
         if (fs.existsSync(p)) {
-          try { current[manifestKey('configs', configFile)] = hashFile(p); } catch { /* unreadable */ }
+          try { current[manifestKey('configs', configFile)] = hashFile(p); }
+          catch { readErrorKeys.add(manifestKey('configs', configFile)); /* CR-15: unreadable ≠ deleted */ }
+        }
+      }
+      // CR-15: carry over previous manifest hashes for unreadable keys so the
+      // next successful read has something to diff against.
+      const prevManifest = loadManifest(repoDir);
+      if (prevManifest) {
+        for (const key of readErrorKeys) {
+          if (current[key] === undefined && prevManifest.files[key] !== undefined) {
+            current[key] = prevManifest.files[key];
+          }
         }
       }
       manifestCurrent = current;
@@ -345,11 +432,36 @@ async function _syncCycle(
       }
 
       // Source 2: watcher-reported deletions
+      // CR-5/CR-12 (CODE-REVIEW-2): a deletion is CANCELLED when the file
+      // exists again at record time — the user recreated or modified it during
+      // the queue→sync window, and the change wins over the deletion (no
+      // tombstone is recorded, so nothing propagates to other machines). Cost:
+      // one existsSync per queued deletion.
       if (pendingDeletions && pendingDeletions.length > 0) {
-        for (const absPath of pendingDeletions) {
-          const rec = recordDeletion(repoDir, state.machineId, absPath, roots, journal);
+        for (const d of pendingDeletions) {
+          if (fs.existsSync(d.path)) continue; // recreated/modified — deletion cancelled
+          // CR-17 (CODE-REVIEW-3): phantom-deletion guard. A file created and
+          // deleted within one debounce window never entered the watcher's
+          // hashIndex, yet still produces a delete event. If the path was
+          // never known to this machine (no manifest key, no tombstone, no
+          // repo copy), recording it would propagate a deletion to other
+          // machines — where an independent copy at the same path could then
+          // be wrongly removed. Only record deletions of KNOWN files.
+          const cls = classifyPath(d.path, roots);
+          if (cls) {
+            const known =
+              journal.some((e) => e.area === cls.area && e.rel === cls.rel) ||
+              prevManifest?.files[manifestKey(cls.area, cls.rel)] !== undefined ||
+              fs.existsSync(path.join(repoDir, repoPathFor(cls.area, cls.rel)));
+            if (!known) continue; // never synced here — nothing to delete
+          }
+          const rec = recordDeletion(repoDir, state.machineId, d.path, roots, journal, d.at);
           if (rec) { recorded++; journalChanged = true; }
         }
+        // CR-10: the queue is drained ONLY here, after the tombstones are
+        // recorded. Early returns above (dirty tree / pull conflict) leave the
+        // queue intact so the next cycle retries instead of losing deletions.
+        pendingDeletions.length = 0;
       }
 
       if (recorded > 0) {
@@ -357,6 +469,9 @@ async function _syncCycle(
         result.deletionsRecorded = recorded;
       }
       if (journalChanged) saveJournal(repoDir, journal);
+    } else if (pendingDeletions && pendingDeletions.length > 0) {
+      // Deletions disabled — drop the queue instead of growing it forever.
+      pendingDeletions.length = 0;
     }
 
     // ── Step 1.6: Apply tombstones (deletions from this or another machine) ──
@@ -375,7 +490,9 @@ async function _syncCycle(
       }
       if (applyRes.throttled) {
         result.deletionsThrottled = true;
-        result.errors.push(`Deletion batch throttled: more than ${delCfg.maxPerCycle} pending tombstones — nothing applied this cycle`);
+        // CR-16: the batch is now capped, not dropped — the remainder is
+        // applied on subsequent cycles (oldest first).
+        result.errors.push(`Deletion batch capped at ${delCfg.maxPerCycle}: ${applyRes.remaining} tombstone(s) left pending for the next cycle`);
       }
     }
 
