@@ -238,6 +238,17 @@ export function startWatcher(
     // Find deleted files
     for (const filePath of hashIndex.keys()) {
       if (!currentFiles.has(filePath)) {
+        // CR-22 (CODE-REVIEW-4): a file that STILL EXISTS but is missing from
+        // the scan is not a deletion. listFiles() returns [] when a watched
+        // directory cannot be read (OneDrive placeholder offline, AV lock,
+        // permissions) — without this check one unreadable directory would
+        // mass-report every known file as deleted, and the deletions would
+        // propagate to ALL machines (tombstones + repo copies removed).
+        // collectChanges() already has the equivalent existsSync guard; the
+        // periodic scan needs its own.
+        try {
+          if (fs.existsSync(filePath)) continue; // unreadable now ≠ deleted
+        } catch { /* treat as gone */ }
         newFiles.push({
           filePath,
           eventType: 'delete',

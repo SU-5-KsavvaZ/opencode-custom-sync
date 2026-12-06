@@ -246,9 +246,26 @@ export function recordDeletionByArea(
   area: SyncArea,
   rel: string,
   existing: Tombstone[],
-  deletedAt?: number
+  deletedAt?: number,
+  roots?: SyncRoots
 ): RecordResult | null {
   if (!rel) return null;
+
+  // CR-20 (CODE-REVIEW-4): staleness check. The repo copy is removed
+  // IMMEDIATELY below and the tombstone propagates to every machine — a wrong
+  // removal is unrecoverable from the repo working tree (only git history
+  // keeps it). If `roots` is known, verify the local file is REALLY gone at
+  // record time: a file recreated between the watcher event and this cycle
+  // cancels the deletion (no tombstone, repo copy untouched). Callers check
+  // too, but this function must be safe on its own.
+  if (roots) {
+    const local = localPathFor(area, rel, roots);
+    if (local) {
+      try {
+        if (fs.existsSync(local)) return null; // recreated — deletion is stale
+      } catch { /* unreadable check — fall through to legacy behaviour */ }
+    }
+  }
 
   // Deduplicate: the same path may be reported twice before the next commit
   const already = existing.find((e) => e.area === area && e.rel === rel);
@@ -296,7 +313,8 @@ export function recordDeletion(
 ): RecordResult | null {
   const cls = classifyPath(absPath, roots);
   if (!cls) return null;
-  return recordDeletionByArea(repoDir, machineId, cls.area, cls.rel, existing, deletedAt);
+  // CR-20: pass roots so the staleness check runs inside recordDeletionByArea
+  return recordDeletionByArea(repoDir, machineId, cls.area, cls.rel, existing, deletedAt, roots);
 }
 
 export interface ApplyResult {
@@ -360,18 +378,44 @@ export function applyJournal(
 
   for (const entry of batch) {
     const local = localPathFor(entry.area, entry.rel, roots);
-    applied.add(tombstoneKey(entry));
-    if (!local) continue;
+    if (!local) {
+      // Root unknown for this area — nothing to delete, mark done.
+      applied.add(tombstoneKey(entry));
+      continue;
+    }
+
+    // CR-21 (CODE-REVIEW-4): staleness check BEFORE the local unlink. The old
+    // code set the applied marker unconditionally and treated an unreadable
+    // mtime as "old" (mtime=0 → unlink) — a file whose stat failed (OneDrive
+    // placeholder offline, AV lock, permissions) was deleted WITHOUT the
+    // recreate guard ever running, and the marker made the deletion permanent.
+    // Now the marker is only set once a DEFINITE outcome is reached:
+    //   * file already gone        → marker (nothing to delete)
+    //   * mtime > deletedAt        → marker (recreated on purpose — keep)
+    //   * unlink succeeded         → marker (deleted)
+    //   * stat/unlink failed       → NO marker: the file is kept and the
+    //                                tombstone stays pending for the next cycle.
+    let exists = false;
+    try { exists = fs.existsSync(local); } catch { continue; } // unknown state — keep
+    if (!exists) {
+      applied.add(tombstoneKey(entry));
+      continue;
+    }
+
+    // Recreate guard: file reappeared after the deletion → keep it.
+    // A stat failure means the guard CANNOT run — keep the file, retry later.
+    let mtime: number;
+    try { mtime = fs.statSync(local).mtimeMs; } catch { continue; }
+    if (mtime > entry.deletedAt) {
+      applied.add(tombstoneKey(entry));
+      continue;
+    }
+
     try {
-      if (fs.existsSync(local)) {
-        // Recreate guard: file reappeared after the deletion → keep it.
-        let mtime = 0;
-        try { mtime = fs.statSync(local).mtimeMs; } catch { /* treat as old */ }
-        if (mtime > entry.deletedAt) continue;
-        fs.unlinkSync(local);
-        result.deleted.push(entry.rel);
-      }
-    } catch { /* file already gone or locked — marker is set either way */ }
+      fs.unlinkSync(local);
+      applied.add(tombstoneKey(entry));
+      result.deleted.push(entry.rel);
+    } catch { /* locked or vanished — no marker; next cycle re-checks */ }
   }
 
   state.appliedTombstones = Array.from(applied);

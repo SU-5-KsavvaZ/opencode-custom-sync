@@ -425,7 +425,10 @@ async function _syncCycle(
             const area = key.slice(0, sep);
             const rel = key.slice(sep + 1);
             if (!activeAreas.has(area)) continue; // track disabled — not a deletion
-            const rec = recordDeletionByArea(repoDir, state.machineId, area as SyncArea, rel, journal);
+            // CR-20: roots passed so recordDeletionByArea re-verifies the file
+            // is really gone at record time (defence in depth against stale
+            // scan results / OneDrive placeholder races).
+            const rec = recordDeletionByArea(repoDir, state.machineId, area as SyncArea, rel, journal, undefined, roots);
             if (rec) { recorded++; journalChanged = true; }
           }
         }
