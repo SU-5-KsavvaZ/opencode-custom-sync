@@ -220,8 +220,12 @@ export function startWatcher(
       const files = listFiles(dir);
       for (const filePath of files) {
         currentFiles.add(filePath);
-        const currentHash = fileHash(filePath);
+        // CR-25: pass the known hash so a read failure (OneDrive placeholder
+        // offline, AV lock) returns prevHash instead of '' — otherwise a
+        // temporarily unreadable file fires a false 'change' event and the
+        // '' poisons hashIndex until the file becomes readable again.
         const prevHash = hashIndex.get(filePath);
+        const currentHash = fileHash(filePath, prevHash);
 
         // New file or changed file
         if (prevHash === undefined || prevHash !== currentHash) {

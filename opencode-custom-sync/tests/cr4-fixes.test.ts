@@ -7,14 +7,16 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
-// CR-21/CR-22 need simulated fs failures (statSync / readdirSync). Node's fs
-// namespace is immutable under vitest 1.x, so the whole module is mocked with
-// a delegating wrapper; failure injection is enabled per-test via globalThis
-// flags (see the two tests that set them).
+// CR-21/CR-22/CR-25 need simulated fs failures (statSync / readdirSync /
+// readFileSync). Node's fs namespace is immutable under vitest 1.x, so the
+// whole module is mocked with a delegating wrapper; failure injection is
+// enabled per-test via globalThis flags (see the tests that set them).
 const cr4Flags = globalThis as unknown as {
   __cr4FailStat?: boolean;
   __cr4FailReaddir?: boolean;
   __cr4ReaddirTarget?: string;
+  __cr4FailRead?: boolean;
+  __cr4ReadTarget?: string;
 };
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -36,6 +38,16 @@ vi.mock('node:fs', async (importOriginal) => {
     }
     return (actual.readdirSync as (...a: unknown[]) => unknown)(p, o);
   }) as typeof actual.readdirSync;
+  wrapped.readFileSync = ((p: unknown, o?: unknown) => {
+    const f = globalThis as unknown as { __cr4FailRead?: boolean; __cr4ReadTarget?: string };
+    if (
+      f.__cr4FailRead && typeof p === 'string' && f.__cr4ReadTarget &&
+      p.replace(/\\/g, '/') === f.__cr4ReadTarget.replace(/\\/g, '/')
+    ) {
+      throw Object.assign(new Error('simulated read failure'), { code: 'EPERM' });
+    }
+    return (actual.readFileSync as (...a: unknown[]) => unknown)(p, o);
+  }) as typeof actual.readFileSync;
   return wrapped as typeof actual;
 });
 import {
@@ -50,7 +62,8 @@ import {
 import { startWatcher, type FileChange } from '../src/watcher.js';
 import { syncEngine } from '../src/sync-engine.js';
 import { git } from '../src/git.js';
-import type { SyncConfig, PendingDeletion } from '../src/types.js';
+import { saveSyncState, loadSyncState } from '../src/state.js';
+import type { SyncConfig, PendingDeletion, SyncState } from '../src/types.js';
 
 function mktemp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix + '-'));
@@ -380,5 +393,105 @@ describe('CR-24 — new machine: foreign tombstones are reported, not applied', 
 
     // Tombstones stay pending (reported for sync_restore, never auto-applied)
     expect(loadJournal(repoDir)).toHaveLength(3);
+  });
+});
+
+// ============================================================
+// CR-25 — watcher periodic scan: unreadable file ≠ false change
+// ============================================================
+// fileHash(filePath, prevHash) returns prevHash on a read error, but the
+// periodic scan used to call fileHash(filePath) WITHOUT prevHash — a
+// temporarily unreadable file (OneDrive placeholder offline, AV lock) fired a
+// false 'change' event and stored '' in hashIndex, poisoning it until the
+// file became readable again (which then fired another 'change').
+
+describe('CR-25 — scanForChanges keeps the known hash when a read fails', () => {
+  it('an unreadable file produces no change event and poisons no hash', async () => {
+    const dir = mktemp('cr25-watch');
+    const filePath = path.join(dir, 'stable.json');
+    fs.writeFileSync(filePath, '{"v":1}');
+
+    const events: FileChange[] = [];
+    // scanInterval 150ms; cooldown after an event is 3s (watcher internal)
+    const stop = startWatcher([dir], (changes) => events.push(...changes), 50, 150);
+
+    try {
+      // Wait for the first scan to register the file (add event, hash H1)
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !events.some((e) => e.eventType === 'add')) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(events.some((e) => e.eventType === 'add')).toBe(true);
+      events.length = 0;
+
+      // File becomes temporarily unreadable (simulated OneDrive placeholder)
+      cr4Flags.__cr4ReadTarget = filePath;
+      cr4Flags.__cr4FailRead = true;
+
+      // Wait past the 3s cooldown so several scans run while unreadable
+      await new Promise((r) => setTimeout(r, 4_000));
+
+      // No false 'change' while unreadable (fileHash returns prevHash)
+      expect(events.filter((e) => e.filePath === filePath)).toHaveLength(0);
+
+      // File readable again — hashIndex must still hold the REAL hash, so no
+      // event fires (the old code stored '' and fired a false 'change' here).
+      cr4Flags.__cr4FailRead = false;
+      await new Promise((r) => setTimeout(r, 600));
+      expect(events.filter((e) => e.filePath === filePath)).toHaveLength(0);
+
+      // A REAL content change is still detected
+      fs.writeFileSync(filePath, '{"v":2}');
+      const deadline2 = Date.now() + 5_000;
+      while (Date.now() < deadline2 && !events.some((e) => e.eventType === 'change')) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(events.some((e) => e.eventType === 'change' && e.filePath === filePath)).toBe(true);
+    } finally {
+      cr4Flags.__cr4FailRead = false;
+      stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================
+// CR-26 — appliedTombstones cap aligned with the journal (2000)
+// ============================================================
+// The old 500-marker cap truncated markers of STILL-ALIVE tombstones, which
+// were then re-processed (and re-reported as offline-skipped) every cycle for
+// up to 30 days. The journal is hard-capped at 2000 entries (MAX_ENTRIES), so
+// a 2000-marker cap can only drop markers of already-pruned tombstones.
+
+describe('CR-26 — saveSyncState keeps markers for all live tombstones', () => {
+  function mkState(count: number): SyncState {
+    return {
+      version: 3,
+      lastSync: Date.now(),
+      machineId: 'm1',
+      hashes: {},
+      remoteCommit: '',
+      pendingChanges: [],
+      appliedTombstones: Array.from({ length: count }, (_, i) => `workspace:f${i}@${1_000_000 + i}`),
+    };
+  }
+
+  it('600 markers survive (the old 500 cap lost 100)', () => {
+    git(repoDir, ['init']);
+    saveSyncState(repoDir, mkState(600));
+    const loaded = loadSyncState(repoDir, configDir);
+    expect(loaded.appliedTombstones).toHaveLength(600);
+    expect(loaded.appliedTombstones![0]).toBe('workspace:f0@1000000');
+    expect(loaded.appliedTombstones![599]).toBe('workspace:f599@1000599');
+  });
+
+  it('2500 markers are capped at the 2000 most recent (journal size)', () => {
+    git(repoDir, ['init']);
+    saveSyncState(repoDir, mkState(2500));
+    const loaded = loadSyncState(repoDir, configDir);
+    expect(loaded.appliedTombstones).toHaveLength(2000);
+    // the NEWEST markers are the ones kept
+    expect(loaded.appliedTombstones![0]).toBe('workspace:f500@1000500');
+    expect(loaded.appliedTombstones![1999]).toBe('workspace:f2499@1002499');
   });
 });

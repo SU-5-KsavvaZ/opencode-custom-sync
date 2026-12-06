@@ -220,7 +220,13 @@ export function saveSyncState(repoDir: string, state: SyncState): void {
       hashes: state.hashes,
       remoteCommit: state.remoteCommit,
       pendingChanges: state.pendingChanges.slice(0, 100),
-      appliedTombstones: (state.appliedTombstones ?? []).slice(-500),
+      // CR-26: cap aligned with the tombstone journal's hard cap (MAX_ENTRIES
+      // = 2000 in deletions.ts). Live markers can never exceed the journal
+      // size, so this truncation only drops markers of PRUNED tombstones —
+      // the old 500 cap lost markers of still-alive tombstones, which were
+      // then re-processed (and re-reported as offline-skipped) every cycle
+      // for up to 30 days until the journal pruned them.
+      appliedTombstones: (state.appliedTombstones ?? []).slice(-2000),
     };
 
     // Atomic write: write to tmp, then rename (atomic on same filesystem)
