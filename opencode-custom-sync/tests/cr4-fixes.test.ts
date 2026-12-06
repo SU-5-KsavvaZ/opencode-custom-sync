@@ -456,6 +456,67 @@ describe('CR-25 — scanForChanges keeps the known hash when a read fails', () =
 });
 
 // ============================================================
+// CR-27 — collectChanges (fs.watch path): unreadable file ≠ false change
+// ============================================================
+// Same bug class as CR-25 on the fs.watch→debounce→collectChanges path:
+// an existing-but-unreadable file hashed to '' → false 'change' event AND
+// hashIndex.delete() → the next scan fired a spurious 'add' as well.
+
+describe('CR-27 — collectChanges keeps the known hash when a read fails', () => {
+  it('a modified-but-unreadable file fires no event and keeps its hash', async () => {
+    const dir = mktemp('cr27-watch');
+    const filePath = path.join(dir, 'session.json');
+    fs.writeFileSync(filePath, '{"v":1}');
+
+    const events: FileChange[] = [];
+    // scanInterval 500ms so the periodic scan does NOT beat the fs.watch
+    // debounce (50ms) to the modified file — isolates the collectChanges path
+    const stop = startWatcher([dir], (changes) => events.push(...changes), 50, 500);
+
+    try {
+      // Wait for the first scan to register the file (add event, hash H1)
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !events.some((e) => e.eventType === 'add')) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(events.some((e) => e.eventType === 'add')).toBe(true);
+
+      // Wait out the 3s cooldown the add event sets (fs.watch events are
+      // ignored during cooldown)
+      await new Promise((r) => setTimeout(r, 3_200));
+      events.length = 0;
+
+      // File becomes unreadable, THEN is modified — fs.watch fires, the
+      // debounce runs collectChanges while the file cannot be read
+      cr4Flags.__cr4ReadTarget = filePath;
+      cr4Flags.__cr4FailRead = true;
+      fs.writeFileSync(filePath, '{"v":2}');
+
+      // Give both the debounce (50ms) and a periodic scan time to run
+      await new Promise((r) => setTimeout(r, 800));
+
+      // No false event of ANY kind while unreadable (CR-27)
+      expect(events.filter((e) => e.filePath === filePath)).toHaveLength(0);
+
+      // Readable again: hashIndex still holds H1, so the real change to v2
+      // is reported as 'change' (the old code had deleted the entry and
+      // would report 'add' instead).
+      cr4Flags.__cr4FailRead = false;
+      const deadline2 = Date.now() + 5_000;
+      while (Date.now() < deadline2 && !events.some((e) => e.filePath === filePath)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(events.some((e) => e.filePath === filePath && e.eventType === 'change')).toBe(true);
+      expect(events.some((e) => e.filePath === filePath && e.eventType === 'add')).toBe(false);
+    } finally {
+      cr4Flags.__cr4FailRead = false;
+      stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================
 // CR-26 — appliedTombstones cap aligned with the journal (2000)
 // ============================================================
 // The old 500-marker cap truncated markers of STILL-ALIVE tombstones, which

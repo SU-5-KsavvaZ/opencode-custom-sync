@@ -119,8 +119,13 @@ export function startWatcher(
     const changes: FileChange[] = [];
     for (const filePath of pendingChanges) {
       const exists = fs.existsSync(filePath);
-      const currentHash = exists ? fileHash(filePath) : '';
+      // CR-27: pass the known hash — same bug class as CR-25. Without
+      // prevHash, an existing-but-unreadable file (OneDrive placeholder
+      // offline, AV lock) hashed to '' and fired a false 'change' event;
+      // the hashIndex entry was then DELETED (see below), turning the next
+      // scan's 'change' into a spurious 'add' as well.
       const prevHash = hashIndex.get(filePath);
+      const currentHash = exists ? fileHash(filePath, prevHash) : '';
 
       // M4: new files (prevHash === undefined) must fire an 'add' event —
       // previously they were silently dropped until the next periodic scan.
