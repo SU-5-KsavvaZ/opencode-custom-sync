@@ -7,6 +7,9 @@
 # Temporary files
 temp_output.txt
 
+# Python
+__pycache__/
+
 # OS files
 .DS_Store
 Thumbs.db
